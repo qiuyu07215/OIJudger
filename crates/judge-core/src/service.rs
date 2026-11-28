@@ -9,9 +9,8 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Context, Result};
 use parking_lot::{Condvar, Mutex};
 
-use crate::compile::Lease;
 use crate::engine::{Engine, Event};
-use crate::judge::{compile_check, judge_problem, prebuild, JudgeContext, ProblemTools};
+use crate::judge::{compile_check_prebuilt, judge_prebuilt, prebuild, JudgeContext, Prebuilt, ProblemTools};
 use crate::model::Problem;
 use crate::result::{CaseResult, ProblemResult};
 use crate::workspace::{Worker, Workspace};
@@ -33,10 +32,19 @@ pub struct Job {
 
 #[derive(Debug, Clone)]
 pub enum ServiceEvent {
-    Started { id: i64 },
-    Case { id: i64, subtask: usize, case: CaseResult },
+    Started {
+        id: i64,
+    },
+    Case {
+        id: i64,
+        subtask: usize,
+        case: CaseResult,
+    },
     /// `result` is `None` when judging was cancelled.
-    Done { id: i64, result: Option<ProblemResult> },
+    Done {
+        id: i64,
+        result: Option<ProblemResult>,
+    },
     Message(String),
 }
 
@@ -46,7 +54,7 @@ struct Item {
     job: Job,
     /// A compile worker is compiling it (or has compiled it).
     prebuilding: bool,
-    lease: Option<Lease>,
+    prepared: Option<Prebuilt>,
 }
 
 struct Shared {
@@ -103,7 +111,7 @@ impl JudgeService {
     }
 
     pub fn submit(&self, job: Job) {
-        self.shared.queue.lock().push_back(Item { job, prebuilding: false, lease: None });
+        self.shared.queue.lock().push_back(Item { job, prebuilding: false, prepared: None });
         self.shared.wake.notify_all();
     }
 
@@ -221,10 +229,10 @@ fn run(
                     }
                 };
                 let Some(problem) = engine.contest.problem(&job.problem) else { continue };
-                let mut lease = None;
-                with_ctx(&job, &mut |ctx| lease = prebuild(ctx, builder, &job.contestant, problem).map(|(l, _)| l));
+                let mut prepared = None;
+                with_ctx(&job, &mut |ctx| prepared = prebuild(ctx, builder, &job.contestant, problem));
                 if let Some(item) = shared.queue.lock().iter_mut().find(|i| i.job.id == job.id) {
-                    item.lease = lease;
+                    item.prepared = prepared;
                 }
             });
         }
@@ -256,19 +264,27 @@ fn run(
                 };
                 shared.running.fetch_add(1, Ordering::Relaxed);
                 let job = &item.job;
+                let mut prepared = item.prepared;
                 sink(ServiceEvent::Started { id: job.id });
                 let result = match engine.contest.problem(&job.problem) {
                     Some(problem) => {
                         let mut result = None;
                         with_ctx(job, &mut |ctx| {
                             if job.compile_only {
-                                result = Some(compile_check(ctx, worker, &job.contestant, problem));
+                                result = Some(compile_check_prebuilt(
+                                    ctx,
+                                    worker,
+                                    &job.contestant,
+                                    problem,
+                                    prepared.take(),
+                                ));
                                 return;
                             }
                             let mut on_case = |si: usize, c: &CaseResult| {
                                 sink(ServiceEvent::Case { id: job.id, subtask: si, case: c.clone() })
                             };
-                            result = judge_problem(ctx, worker, &job.contestant, problem, &mut on_case);
+                            result =
+                                judge_prebuilt(ctx, worker, &job.contestant, problem, prepared.take(), &mut on_case);
                         });
                         result
                     }
@@ -280,7 +296,6 @@ fn run(
                         format!("Unknown problem {}", job.problem),
                     )),
                 };
-                drop(item.lease);
                 {
                     let mut busy = shared.busy.lock();
                     if let Some(i) = busy.iter().position(|c| *c == job.contestant) {

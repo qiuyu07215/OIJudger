@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 
 use crate::checker::{run_checker, CheckerLimits};
 use crate::compare::compare_files;
-use crate::compile::{build, BuildLimits, BuildOutput, BuildRequest, CompilerConfig, Lang};
+use crate::compile::{
+    build_with_inputs, hash_source, BuildLimits, BuildOutput, BuildRequest, CompilerConfig, Lang, Lease,
+};
 use crate::discover::{find_answer, find_source};
 use crate::model::{Case, ContestDir, Problem, ProblemKind};
 use crate::result::{now, round_score, CaseResult, ProblemResult, Status, SubtaskResult, Verdict};
@@ -98,6 +100,7 @@ pub struct ProblemTools {
     /// Checker executable, or the reason it is unavailable.
     pub checker: Option<std::result::Result<PathBuf, String>>,
     pub interactor: Option<std::result::Result<PathBuf, String>>,
+    pub(crate) leases: Vec<std::sync::Arc<Lease>>,
 }
 
 pub struct JudgeContext<'a> {
@@ -121,9 +124,7 @@ pub fn source_fingerprint(dir: &ContestDir, contestant: &str, problem: &Problem)
     let mut add = |p: Option<PathBuf>, h: &mut blake3::Hasher| {
         if let Some(p) = p {
             if let Ok(data) = std::fs::read(&p) {
-                h.update(p.file_name().unwrap_or_default().to_string_lossy().as_bytes());
-                h.update(&(data.len() as u64).to_le_bytes());
-                h.update(&data);
+                hash_source(h, &p, &data);
                 any = true;
             }
         }
@@ -173,7 +174,18 @@ pub fn judge_problem(
     problem: &Problem,
     on_case: &mut dyn FnMut(usize, &CaseResult),
 ) -> Option<ProblemResult> {
-    judge_with(ctx, worker, contestant, problem, None, on_case)
+    judge_prebuilt(ctx, worker, contestant, problem, None, on_case)
+}
+
+pub(crate) fn judge_prebuilt(
+    ctx: &JudgeContext,
+    worker: &Worker,
+    contestant: &str,
+    problem: &Problem,
+    prepared: Option<Prebuilt>,
+    on_case: &mut dyn FnMut(usize, &CaseResult),
+) -> Option<ProblemResult> {
+    judge_with(ctx, worker, contestant, problem, None, prepared, on_case)
 }
 
 /// Judge again, alone, the cases of `previous` that hit the time limit;
@@ -189,7 +201,7 @@ pub fn recheck_problem(
     previous: &ProblemResult,
     on_case: &mut dyn FnMut(usize, &CaseResult),
 ) -> Option<ProblemResult> {
-    judge_with(ctx, worker, contestant, problem, Some(previous), on_case)
+    judge_with(ctx, worker, contestant, problem, Some(previous), None, on_case)
 }
 
 /// Does `r` have a case worth re-running alone?
@@ -197,21 +209,30 @@ pub fn has_time_limit_case(r: &ProblemResult) -> bool {
     r.status == Status::Judged && r.subtasks.iter().flat_map(|s| &s.cases).any(|c| c.verdict == Verdict::TLE)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn judge_with(
     ctx: &JudgeContext,
     worker: &Worker,
     contestant: &str,
     problem: &Problem,
     previous: Option<&ProblemResult>,
+    prepared: Option<Prebuilt>,
     on_case: &mut dyn FnMut(usize, &CaseResult),
 ) -> Option<ProblemResult> {
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut source_hash = None;
     let full = problem.full_score();
-    let mut res = match judge_inner(ctx, worker, contestant, problem, previous, on_case) {
+    let mut res = match judge_inner(ctx, worker, contestant, problem, previous, prepared, &mut source_hash, on_case) {
         Ok(Some(r)) => r,
         Ok(None) => return None,
         Err(e) => ProblemResult::empty(contestant, &problem.name, full, Status::SystemError, format!("{e:#}")),
     };
-    res.source_hash = source_fingerprint(ctx.dir, contestant, problem);
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    res.source_hash = source_hash.unwrap_or_else(|| source_fingerprint(ctx.dir, contestant, problem));
     res.problem_hash = ctx.problem_hashes.get(&problem.name).cloned().unwrap_or_default();
     res.judged_at = now();
     Some(res)
@@ -226,16 +247,23 @@ enum Runner {
     Answers,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn judge_inner(
     ctx: &JudgeContext,
     worker: &Worker,
     contestant: &str,
     problem: &Problem,
     previous: Option<&ProblemResult>,
+    prepared: Option<Prebuilt>,
+    source_hash: &mut Option<String>,
     on_case: &mut dyn FnMut(usize, &CaseResult),
 ) -> Result<Option<ProblemResult>> {
     let full = problem.full_score();
     let empty = |status, msg: String| Ok(Some(ProblemResult::empty(contestant, &problem.name, full, status, msg)));
+    let prepared = prepared.map(|p| {
+        *source_hash = Some(p.source_hash);
+        p.program
+    });
 
     let tools = (ctx.problem_tools)(worker, problem);
     if let Some(Err(e)) = &tools.checker {
@@ -247,7 +275,7 @@ fn judge_inner(
 
     let mut compile_log = String::new();
     // Dropped in reverse order: the grant is revoked before the lease ends.
-    let mut _exe_lease: Option<crate::compile::Lease> = None; // keeps the program in the cache
+    let mut _exe_lease: Option<Lease> = None; // keeps the program in the cache
     let mut _exe_grant: Option<ExeGrant> = None; // held until judging ends
     let runner = if problem.kind == ProblemKind::Answer {
         let any = problem
@@ -259,39 +287,48 @@ fn judge_inner(
             return empty(Status::NoSource, "No answer files found".into());
         }
         Runner::Answers
-    } else if is_multi_program(problem) {
-        match prepare_multi(ctx, worker, contestant, problem)? {
-            Prepared::Ready(r, log) => {
-                compile_log = log;
-                r
-            }
-            Prepared::Missing(m) => return empty(Status::NoSource, m),
-            Prepared::CompileError(m) => return empty(Status::CompileError, m),
-            Prepared::Config(m) => return empty(Status::SystemError, m),
-        }
     } else {
-        let Some(req) = build_request(ctx, contestant, problem)? else {
-            return empty(Status::NoSource, "Source file not found".into());
+        let program = match prepared {
+            Some(program) => program,
+            None => {
+                let Some(p) = prebuild(ctx, worker, contestant, problem) else { return Ok(None) };
+                *source_hash = Some(p.source_hash);
+                p.program
+            }
         };
-        let req = match req {
-            Ok(r) => r,
-            Err(msg) => return empty(Status::SystemError, msg),
-        };
-        let (_, version) = ctx.tools.get(req.compiler.lang).expect("checked in build_request");
-        match build(worker, &req, version, &ctx.dir.build_cache(), &ctx.settings.build)? {
-            BuildOutput::Failed { log } => return empty(Status::CompileError, log),
-            BuildOutput::Ok { exe, log, lease, .. } => {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match program {
+            Err((status, message)) => return empty(status, message),
+            Ok(CompiledProgram::Single { exe, log, lease }) => {
                 compile_log = log;
                 _exe_lease = Some(lease);
                 worker.fresh_run_dir()?;
-                // Run the cached program where it is: copying it would make
-                // antivirus software scan it again before the first run.
-                // Only this worker's sandbox may read it, for this task.
+                // Run the cached program in place to avoid rescanning a copy.
                 _exe_grant = Some(ExeGrant::new(worker, &exe)?);
                 Runner::Program { exe: exe.to_string_lossy().into_owned(), keep: Vec::new(), procs: 1 }
             }
+            Ok(CompiledProgram::Multi { programs, log }) => {
+                compile_log = log;
+                let run_dir = worker.fresh_run_dir()?;
+                let mut keep = Vec::new();
+                for (exe, name, _lease) in programs {
+                    let dst = run_dir.join(&name);
+                    retry_io(|| std::fs::copy(&exe, &dst)).with_context(|| format!("copying {}", exe.display()))?;
+                    if ctx.settings.patch_stack {
+                        sandbox::set_stack_reserve(&dst, problem.max_memory_mb() << 20)?;
+                    }
+                    keep.push(name);
+                }
+                let procs = keep.len() as u32 + 1;
+                Runner::Program { exe: "grader.exe".into(), keep, procs }
+            }
         }
     };
+
+    // Earlier test cases are reusable only for the same compiled source.
+    let previous = previous.filter(|p| source_hash.as_ref().is_none_or(|hash| *hash == p.source_hash));
 
     let mut effective: Vec<f64> = Vec::with_capacity(problem.subtasks.len());
     let mut subtasks = Vec::with_capacity(problem.subtasks.len());
@@ -364,38 +401,131 @@ fn judge_inner(
     }))
 }
 
-/// `Ok(None)`: no source. `Ok(Some(Err))`: configuration problem.
-/// Compile ahead of judging (the compile pipeline); results land in the
-/// build cache, errors are reported later by the judging worker.
-/// Compile a task's program ahead of judging. Returns a lease on the
-/// cached program (keep it until the task is judged) and the number of bytes
-/// added to the cache.
-pub(crate) fn prebuild(
+pub(crate) struct Prebuilt {
+    source_hash: String,
+    program: Result<CompiledProgram, (Status, String)>,
+}
+
+enum CompiledProgram {
+    Single { exe: PathBuf, log: String, lease: Lease },
+    Multi { programs: Vec<(PathBuf, String, Lease)>, log: String },
+}
+
+pub(crate) enum CompilePlan {
+    Answer,
+    Single { request: BuildRequest, sources: usize },
+    Multi(MultiRequest),
+    Unavailable(Status, String),
+}
+
+impl CompilePlan {
+    pub(crate) fn new(
+        dir: &ContestDir,
+        settings: &Settings,
+        tools: &Toolset,
+        contestant: &str,
+        problem: &Problem,
+    ) -> Self {
+        if problem.kind == ProblemKind::Answer {
+            return Self::Answer;
+        }
+        if is_multi_program(problem) {
+            return match multi_request(dir, contestant, problem) {
+                Ok(request) => Self::Multi(request),
+                Err(msg) => Self::Unavailable(Status::SystemError, msg),
+            };
+        }
+        match build_request(dir, settings, tools, contestant, problem) {
+            Ok(Some(request)) => {
+                let sources = if problem.kind == ProblemKind::Communication {
+                    problem.communication.as_ref().map_or(0, |comm| comm.sources.len())
+                } else {
+                    1
+                };
+                Self::Single { request, sources }
+            }
+            Ok(None) => Self::Unavailable(Status::NoSource, "Source file not found".into()),
+            Err(msg) => Self::Unavailable(Status::SystemError, msg),
+        }
+    }
+
+    pub(crate) fn needs_builder(&self, tools: &Toolset) -> bool {
+        match self {
+            Self::Single { .. } => true,
+            Self::Multi(request) => request
+                .sources
+                .first()
+                .and_then(|(_, path)| path.as_deref())
+                .is_some_and(|p| tools.get(Lang::from_path(p).unwrap_or(Lang::Cpp)).is_some()),
+            Self::Answer | Self::Unavailable(..) => false,
+        }
+    }
+}
+
+/// Prepare the program and its diagnostics for the judging worker.
+pub(crate) fn prebuild(ctx: &JudgeContext, worker: &Worker, contestant: &str, problem: &Problem) -> Option<Prebuilt> {
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    prebuild_planned(
+        ctx,
+        worker,
+        contestant,
+        problem,
+        &CompilePlan::new(ctx.dir, ctx.settings, ctx.tools, contestant, problem),
+    )
+}
+
+pub(crate) fn prebuild_planned(
     ctx: &JudgeContext,
     worker: &Worker,
     contestant: &str,
     problem: &Problem,
-) -> Option<(crate::compile::Lease, u64)> {
-    if problem.kind == ProblemKind::Answer || is_multi_program(problem) || ctx.cancel.load(Ordering::Relaxed) {
+    plan: &CompilePlan,
+) -> Option<Prebuilt> {
+    if ctx.cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let Ok(Some(Ok(req))) = build_request(ctx, contestant, problem) else { return None };
-    let (_, version) = ctx.tools.get(req.compiler.lang)?;
-    match build(worker, &req, version, &ctx.dir.build_cache(), &ctx.settings.build) {
-        Ok(BuildOutput::Ok { exe, lease, fresh, .. }) => {
-            let added = if fresh { std::fs::metadata(&exe).map(|m| m.len()).unwrap_or(0) } else { 0 };
-            Some((lease, added))
+    let mut source_hash = None;
+    let system_error = |e: anyhow::Error| (Status::SystemError, format!("{e:#}"));
+    let program = match plan {
+        CompilePlan::Answer => return None,
+        CompilePlan::Multi(request) => {
+            prepare_multi(ctx, worker, problem, request, &mut source_hash).unwrap_or_else(|e| Err(system_error(e)))
         }
-        _ => None,
+        CompilePlan::Unavailable(status, msg) => {
+            if *status == Status::NoSource && problem.kind != ProblemKind::Communication {
+                source_hash = Some(String::new());
+            }
+            Err((*status, msg.clone()))
+        }
+        CompilePlan::Single { request, sources } => (|| {
+            let inputs = request.read_inputs().map_err(system_error)?;
+            source_hash = Some(inputs.source_hash(request, *sources));
+            let (_, version) = ctx.tools.get(request.compiler.lang).expect("configured compiler");
+            match build_with_inputs(worker, request, &inputs, version, &ctx.dir.build_cache(), &ctx.settings.build)
+                .map_err(system_error)?
+            {
+                BuildOutput::Failed { log } => Err((Status::CompileError, log)),
+                BuildOutput::Ok { exe, log, lease, .. } => Ok(CompiledProgram::Single { exe, log, lease }),
+            }
+        })(),
+    };
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return None;
     }
+    let source_hash = source_hash.unwrap_or_else(|| source_fingerprint(ctx.dir, contestant, problem));
+    Some(Prebuilt { source_hash, program })
 }
 
-pub(crate) fn build_request(
-    ctx: &JudgeContext,
+fn build_request(
+    dir: &ContestDir,
+    settings: &Settings,
+    tools: &Toolset,
     contestant: &str,
     problem: &Problem,
-) -> Result<Option<std::result::Result<BuildRequest, String>>> {
-    let data = |rel: &str| ctx.dir.data_file(rel);
+) -> std::result::Result<Option<BuildRequest>, String> {
+    let data = |rel: &str| dir.data_file(rel);
     let file_name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut files: Vec<(PathBuf, String, bool)> = Vec::new();
     let lang;
@@ -404,24 +534,24 @@ pub(crate) fn build_request(
             let comm = problem.communication.clone().unwrap_or_default();
             let mut main_lang = None;
             for n in &comm.sources {
-                let Some(src) = find_source(ctx.dir, contestant, problem, n) else { return Ok(None) };
+                let Some(src) = find_source(dir, contestant, problem, n) else { return Ok(None) };
                 main_lang = main_lang.or(Lang::from_path(&src));
                 files.push((src.clone(), file_name(&src), Lang::from_path(&src).is_some()));
             }
             if files.is_empty() {
-                return Ok(Some(Err("Communication problem has no source files configured".into())));
+                return Err("Communication problem has no source files configured".into());
             }
             for i in &comm.interfaces {
                 let p = data(i);
                 if !p.is_file() {
-                    return Ok(Some(Err(format!("Interface file not found: {i}"))));
+                    return Err(format!("Interface file not found: {i}"));
                 }
                 files.push((p.clone(), file_name(&p), Lang::from_path(&p).is_some()));
             }
             lang = main_lang.unwrap_or(Lang::Cpp);
         }
         _ => {
-            let Some(src) = find_source(ctx.dir, contestant, problem, problem.source_name()) else {
+            let Some(src) = find_source(dir, contestant, problem, problem.source_name()) else {
                 return Ok(None);
             };
             lang = Lang::from_path(&src).unwrap_or(Lang::Cpp);
@@ -432,7 +562,7 @@ pub(crate) fn build_request(
                     if !g.header_path.is_empty() {
                         let p = data(&g.header_path);
                         if !p.is_file() {
-                            return Ok(Some(Err(format!("Interaction header not found: {}", g.header_path))));
+                            return Err(format!("Interaction header not found: {}", g.header_path));
                         }
                         let name = if g.header_name.is_empty() { file_name(&p) } else { g.header_name.clone() };
                         files.push((p, name, false));
@@ -440,7 +570,7 @@ pub(crate) fn build_request(
                     if !g.grader_path.is_empty() {
                         let p = data(&g.grader_path);
                         if !p.is_file() {
-                            return Ok(Some(Err(format!("Grader not found: {}", g.grader_path))));
+                            return Err(format!("Grader not found: {}", g.grader_path));
                         }
                         files.push((p.clone(), file_name(&p), true));
                     }
@@ -448,17 +578,17 @@ pub(crate) fn build_request(
             }
         }
     }
-    let Some((compiler, _)) = ctx.tools.get(lang) else {
-        return Ok(Some(Err(format!("No compiler configured for {lang:?}"))));
+    let Some((compiler, _)) = tools.get(lang) else {
+        return Err(format!("No compiler configured for {lang:?}"));
     };
     let compiler = problem_compiler(problem, compiler);
     let mut extra_args = problem.compile_args.clone();
-    if ctx.settings.patch_stack {
+    if settings.patch_stack {
         // Windows gives programs a 2 MB stack by default; make the stack as
         // large as the memory limit, like on Linux judges.
         extra_args.push_str(&format!(" -Wl,--stack,{}", problem.max_memory_mb() << 20));
     }
-    Ok(Some(Ok(BuildRequest { files, compiler, extra_args })))
+    Ok(Some(BuildRequest { files, compiler, extra_args }))
 }
 
 /// `compiler` with the problem's own arguments, if it sets any for the language.
@@ -744,26 +874,23 @@ fn is_multi_program(problem: &Problem) -> bool {
     problem.kind == ProblemKind::Communication && problem.communication.as_ref().is_some_and(|c| c.multi_program)
 }
 
-enum Prepared {
-    Ready(Runner, String),
-    Missing(String),
-    CompileError(String),
-    Config(String),
+pub(crate) struct MultiRequest {
+    grader: PathBuf,
+    headers: Vec<(PathBuf, String, bool)>,
+    sources: Vec<(String, Option<PathBuf>)>,
 }
 
-/// Multi-program communication: compile every contestant source and the
-/// grader separately, then put all executables into a fresh run directory.
-fn prepare_multi(ctx: &JudgeContext, worker: &Worker, contestant: &str, problem: &Problem) -> Result<Prepared> {
-    let comm = problem.communication.clone().unwrap_or_default();
+fn multi_request(dir: &ContestDir, contestant: &str, problem: &Problem) -> Result<MultiRequest, String> {
+    let comm = problem.communication.as_ref().expect("multi-program configuration");
     let file_name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
 
     let mut grader: Option<PathBuf> = None;
     let mut headers: Vec<(PathBuf, String, bool)> = Vec::new();
     for i in &comm.interfaces {
-        let p = ctx.dir.data_file(i);
+        let p = dir.data_file(i);
         if !p.is_file() {
-            return Ok(Prepared::Config(format!("Interface file not found: {i}")));
+            return Err(format!("Interface file not found: {i}"));
         }
         if Lang::from_path(&p).is_some() && stem(&p).eq_ignore_ascii_case("grader") {
             grader = Some(p);
@@ -772,65 +899,92 @@ fn prepare_multi(ctx: &JudgeContext, worker: &Worker, contestant: &str, problem:
         }
     }
     let Some(grader) = grader else {
-        return Ok(Prepared::Config("Multi-program communication needs a grader.cpp among the interface files".into()));
+        return Err("Multi-program communication needs a grader.cpp among the interface files".into());
     };
     if comm.sources.is_empty() {
-        return Ok(Prepared::Config("Communication problem has no source files configured".into()));
+        return Err("Communication problem has no source files configured".into());
     }
 
-    let compile = |main: &Path| -> Result<std::result::Result<(PathBuf, String, crate::compile::Lease), String>> {
-        let lang = Lang::from_path(main).unwrap_or(Lang::Cpp);
-        let Some((compiler, version)) = ctx.tools.get(lang) else {
-            return Ok(Err(format!("No compiler configured for {lang:?}")));
-        };
-        let mut files = vec![(main.to_path_buf(), file_name(main), true)];
-        files.extend(headers.iter().cloned());
-        let req = BuildRequest {
-            files,
-            compiler: problem_compiler(problem, compiler),
-            extra_args: problem.compile_args.clone(),
-        };
-        Ok(match build(worker, &req, version, &ctx.dir.build_cache(), &ctx.settings.build)? {
-            BuildOutput::Ok { exe, log, lease, .. } => Ok((exe, log, lease)),
-            BuildOutput::Failed { log } => Err(log),
-        })
-    };
+    let sources = comm.sources.iter().map(|n| (n.clone(), find_source(dir, contestant, problem, n))).collect();
+    Ok(MultiRequest { grader, headers, sources })
+}
 
-    // Leases are held until the programs are copied into the run directory.
-    let mut programs: Vec<(PathBuf, String, crate::compile::Lease)> = Vec::new();
-    let mut logs = String::new();
-    for n in &comm.sources {
-        let Some(src) = find_source(ctx.dir, contestant, problem, n) else {
-            return Ok(Prepared::Missing(format!("{n} not found")));
+/// Compile each communication program independently. Leases travel with
+/// the queue item until its executables have been copied into the run directory.
+fn prepare_multi(
+    ctx: &JudgeContext,
+    worker: &Worker,
+    problem: &Problem,
+    request: &MultiRequest,
+    source_hash: &mut Option<String>,
+) -> Result<Result<CompiledProgram, (Status, String)>> {
+    let file_name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let mut hash = blake3::Hasher::new();
+    let sources: Vec<_> = request
+        .sources
+        .iter()
+        .map(|(_, path)| {
+            path.as_ref().map(|path| {
+                let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()));
+                if let Ok(bytes) = &bytes {
+                    hash_source(&mut hash, path, bytes);
+                }
+                (path, bytes)
+            })
+        })
+        .collect();
+    *source_hash = Some(if sources.iter().flatten().any(|(_, data)| data.is_ok()) {
+        hash.finalize().to_hex()[..32].to_string()
+    } else {
+        String::new()
+    });
+
+    let compile =
+        |main: &Path, bytes: Option<Vec<u8>>| -> Result<std::result::Result<(PathBuf, String, Lease), String>> {
+            let lang = Lang::from_path(main).unwrap_or(Lang::Cpp);
+            let Some((compiler, version)) = ctx.tools.get(lang) else {
+                return Ok(Err(format!("No compiler configured for {lang:?}")));
+            };
+            let mut files = vec![(main.to_path_buf(), file_name(main), true)];
+            files.extend(request.headers.iter().cloned());
+            let req = BuildRequest {
+                files,
+                compiler: problem_compiler(problem, compiler),
+                extra_args: problem.compile_args.clone(),
+            };
+            let inputs = req.read_inputs_with_first(bytes)?;
+            Ok(match build_with_inputs(worker, &req, &inputs, version, &ctx.dir.build_cache(), &ctx.settings.build)? {
+                BuildOutput::Ok { exe, log, lease, .. } => Ok((exe, log, lease)),
+                BuildOutput::Failed { log } => Err(log),
+            })
         };
-        match compile(&src)? {
+
+    let mut programs = Vec::new();
+    let mut logs = String::new();
+    for ((name, _), source) in request.sources.iter().zip(sources) {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("Cancelled");
+        }
+        let Some((src, bytes)) = source else {
+            return Ok(Err((Status::NoSource, format!("{name} not found"))));
+        };
+        match compile(src, Some(bytes?))? {
             Ok((exe, log, lease)) => {
                 if !log.trim().is_empty() {
-                    logs.push_str(&format!("[{}]\n{}\n", file_name(&src), log.trim()));
+                    logs.push_str(&format!("[{}]\n{}\n", file_name(src), log.trim()));
                 }
-                programs.push((exe, format!("{}.exe", stem(&src)), lease));
+                programs.push((exe, format!("{}.exe", stem(src)), lease));
             }
-            Err(log) => return Ok(Prepared::CompileError(format!("[{}]\n{log}", file_name(&src)))),
+            Err(log) => return Ok(Err((Status::CompileError, format!("[{}]\n{log}", file_name(src))))),
         }
     }
-    let (grader_exe, grader_lease) = match compile(&grader)? {
+    let (grader_exe, grader_lease) = match compile(&request.grader, None)? {
         Ok((exe, _, lease)) => (exe, lease),
-        Err(log) => return Ok(Prepared::Config(format!("Grader failed to compile:\n{log}"))),
+        Err(log) => return Ok(Err((Status::SystemError, format!("Grader failed to compile:\n{log}")))),
     };
     programs.push((grader_exe, "grader.exe".into(), grader_lease));
-
-    let run_dir = worker.fresh_run_dir()?;
-    let mut keep = Vec::new();
-    for (exe, name, _) in &programs {
-        let dst = run_dir.join(name);
-        retry_io(|| std::fs::copy(exe, &dst)).with_context(|| format!("copying {}", exe.display()))?;
-        if ctx.settings.patch_stack {
-            sandbox::set_stack_reserve(&dst, problem.max_memory_mb() << 20)?;
-        }
-        keep.push(name.clone());
-    }
-    let procs = programs.len() as u32 + 1;
-    Ok(Prepared::Ready(Runner::Program { exe: "grader.exe".into(), keep, procs }, logs))
+    Ok(Ok(CompiledProgram::Multi { programs, log: logs }))
 }
 
 /// Read access for one worker's sandbox to a cached executable, revoked on
@@ -861,32 +1015,25 @@ impl Drop for ExeGrant<'_> {
 /// Only compile a task's program (OI contests with compile-check feedback).
 /// `Judged` with score 0 means it compiled; `CompileError` carries the log.
 pub fn compile_check(ctx: &JudgeContext, worker: &Worker, contestant: &str, problem: &Problem) -> ProblemResult {
+    compile_check_prebuilt(ctx, worker, contestant, problem, None)
+}
+
+pub(crate) fn compile_check_prebuilt(
+    ctx: &JudgeContext,
+    worker: &Worker,
+    contestant: &str,
+    problem: &Problem,
+    prepared: Option<Prebuilt>,
+) -> ProblemResult {
     let full = problem.full_score();
     let out = |status, msg: String| ProblemResult::empty(contestant, &problem.name, full, status, msg);
     if problem.kind == ProblemKind::Answer {
         return out(Status::Judged, String::new());
     }
-    if is_multi_program(problem) {
-        return match prepare_multi(ctx, worker, contestant, problem) {
-            Ok(Prepared::Ready(_, log)) => out(Status::Judged, log),
-            Ok(Prepared::Missing(m)) => out(Status::NoSource, m),
-            Ok(Prepared::CompileError(m)) => out(Status::CompileError, m),
-            Ok(Prepared::Config(m)) => out(Status::SystemError, m),
-            Err(e) => out(Status::SystemError, format!("{e:#}")),
-        };
-    }
-    let req = match build_request(ctx, contestant, problem) {
-        Ok(Some(Ok(r))) => r,
-        Ok(Some(Err(m))) => return out(Status::SystemError, m),
-        Ok(None) => return out(Status::NoSource, "Source file not found".into()),
-        Err(e) => return out(Status::SystemError, format!("{e:#}")),
-    };
-    let Some((_, version)) = ctx.tools.get(req.compiler.lang) else {
-        return out(Status::SystemError, "No compiler".into());
-    };
-    match build(worker, &req, version, &ctx.dir.build_cache(), &ctx.settings.build) {
-        Ok(BuildOutput::Ok { log, .. }) => out(Status::Judged, log.trim().to_string()),
-        Ok(BuildOutput::Failed { log }) => out(Status::CompileError, log),
-        Err(e) => out(Status::SystemError, format!("{e:#}")),
+    match prepared.or_else(|| prebuild(ctx, worker, contestant, problem)).map(|p| p.program) {
+        Some(Ok(CompiledProgram::Single { log, .. })) => out(Status::Judged, log.trim().to_string()),
+        Some(Ok(CompiledProgram::Multi { log, .. })) => out(Status::Judged, log),
+        Some(Err((status, msg))) => out(status, msg),
+        None => out(Status::SystemError, "Cancelled".into()),
     }
 }

@@ -1,9 +1,13 @@
 //! Compiler discovery and sandboxed, cached compilation.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 use anyhow::{Context, Result};
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::{retry_io, Worker};
@@ -145,10 +149,6 @@ fn hidden(mut c: Command) -> Command {
     c
 }
 
-fn includes_bits(p: &Path) -> bool {
-    std::fs::read(p).map(|d| d.windows(14).any(|w| w == b"bits/stdc++.h>")).unwrap_or(false)
-}
-
 /// Root of precompiled headers, readable by build sandboxes.
 pub fn pch_root() -> PathBuf {
     crate::workspace::work_base().parent().map(|p| p.join("pch")).unwrap_or_else(|| PathBuf::from("pch"))
@@ -263,106 +263,274 @@ pub struct BuildRequest {
 pub enum BuildOutput {
     /// `lease` keeps `exe` from being evicted from the cache while it is in
     /// use; `fresh` is true when it was compiled now (not a cache hit).
-    Ok { exe: PathBuf, log: String, lease: Lease, fresh: bool },
-    Failed { log: String },
+    Ok {
+        exe: PathBuf,
+        log: String,
+        lease: Lease,
+        fresh: bool,
+    },
+    Failed {
+        log: String,
+    },
 }
 
-/// Cached programs in use. Eviction ([`evict`]) never deletes a leased file;
-/// checking a cache entry and leasing it happen under the same lock.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct LeaseTable {
-    count: std::collections::HashMap<PathBuf, usize>,
-    /// Programs whose last lease ended, oldest first: they were judged in
-    /// this run and are the cheapest to evict.
-    released: Vec<PathBuf>,
+    count: HashMap<PathBuf, usize>,
+    /// Programs whose last lease ended, oldest first.
+    released: VecDeque<PathBuf>,
+    queued: HashSet<PathBuf>,
 }
 
-static LEASES: std::sync::LazyLock<parking_lot::Mutex<LeaseTable>> = std::sync::LazyLock::new(Default::default);
+/// Shared by all builders and collectors for this cache directory.
+#[derive(Debug, Default)]
+pub(crate) struct CacheDirectory {
+    leases: Mutex<LeaseTable>,
+    reclaim: Mutex<Option<(u64, std::time::Instant)>>,
+    writes: Mutex<()>,
+    used: OnceLock<AtomicU64>,
+    changes: AtomicU64,
+    scans: AtomicU64,
+    lease_wait_ns: AtomicU64,
+    debug: bool,
+}
+
+impl CacheDirectory {
+    pub(crate) fn open(dir: &Path) -> Result<Arc<Self>> {
+        static CACHES: LazyLock<Mutex<HashMap<PathBuf, Weak<CacheDirectory>>>> = LazyLock::new(Default::default);
+        {
+            let dirs = CACHES.lock();
+            if let Some(cache) = dirs.get(dir).and_then(Weak::upgrade) {
+                return Ok(cache);
+            }
+        }
+        std::fs::create_dir_all(dir)?;
+        let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut dirs = CACHES.lock();
+        if let Some(cache) = dirs.get(&key).and_then(Weak::upgrade) {
+            dirs.insert(dir.to_path_buf(), Arc::downgrade(&cache));
+            return Ok(cache);
+        }
+        dirs.retain(|_, cache| cache.strong_count() > 0);
+        let cache = Arc::new(Self { debug: std::env::var_os("OIJ_DEBUG").is_some(), ..Self::default() });
+        dirs.insert(key, Arc::downgrade(&cache));
+        dirs.insert(dir.to_path_buf(), Arc::downgrade(&cache));
+        Ok(cache)
+    }
+
+    fn lock_leases(&self) -> MutexGuard<'_, LeaseTable> {
+        let start = self.debug.then(std::time::Instant::now);
+        let guard = self.leases.lock();
+        if let Some(start) = start {
+            self.lease_wait_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        guard
+    }
+
+    pub(crate) fn track_usage(&self, dir: &Path) {
+        if self.used.get().is_some() {
+            return;
+        }
+        // Keep publications out of the initial measurement without holding the lease lock.
+        let _writes = self.writes.lock();
+        self.used.get_or_init(|| {
+            self.scans.fetch_add(1, Ordering::Relaxed);
+            AtomicU64::new(
+                cache_files(dir)
+                    .filter(|e| !e.path().extension().is_some_and(|x| x == "tmp"))
+                    .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()))
+                    .map(|m| m.len())
+                    .sum(),
+            )
+        });
+    }
+
+    fn record_write(&self, old_size: u64, new_size: u64) {
+        if self.used.get().is_some() {
+            self.adjust_usage(old_size, new_size);
+            self.changes.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn adjust_usage(&self, old_size: u64, new_size: u64) {
+        if let Some(used) = self.used.get() {
+            if new_size >= old_size {
+                used.fetch_add(new_size - old_size, Ordering::Relaxed);
+            } else {
+                let _ = used.try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+                    Some(bytes.saturating_sub(old_size - new_size))
+                });
+            }
+        }
+    }
+
+    pub(crate) fn make_room(&self, dir: &Path, limit: u64, target: u64) -> bool {
+        let Some(used) = self.used.get() else { return true };
+        if used.load(Ordering::Relaxed) <= limit {
+            return true;
+        }
+        let mut blocked_at = self.reclaim.lock();
+        let bytes = used.load(Ordering::Relaxed);
+        if bytes <= limit {
+            return true;
+        }
+        let generation = self.changes.load(Ordering::Acquire);
+        if blocked_at.is_some_and(|(seen, at)| seen == generation && at.elapsed().as_secs() < 1) {
+            return false;
+        }
+        self.evict(dir, bytes.saturating_sub(target));
+        let room = used.load(Ordering::Relaxed) <= limit;
+        // Retry if a program became available (or was published) during collection.
+        *blocked_at = (!room).then(|| (generation, std::time::Instant::now()));
+        room
+    }
+
+    fn evict(&self, dir: &Path, need: u64) {
+        let mut released = {
+            let mut leases = self.lock_leases();
+            leases.queued.clear();
+            std::mem::take(&mut leases.released)
+        };
+        let mut freed = 0;
+        while freed < need {
+            let Some(name) = released.pop_front() else { break };
+            freed += self.remove_unleased(dir, &name);
+        }
+        if !released.is_empty() {
+            let mut leases = self.lock_leases();
+            // Keep the older entries first, but leave any re-released path
+            // at its newer position.
+            released.retain(|name| leases.queued.insert(name.clone()));
+            released.append(&mut leases.released);
+            leases.released = released;
+        }
+        if freed >= need {
+            return;
+        }
+
+        // Enumerating and sorting candidates does not block cache hits or lease drops.
+        self.scans.fetch_add(1, Ordering::Relaxed);
+        let mut old: Vec<_> = cache_files(dir)
+            .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, PathBuf::from(e.file_name()))))
+            .collect();
+        old.sort_unstable();
+        for (_, name) in old {
+            freed += self.remove_unleased(dir, &name);
+            if freed >= need {
+                break;
+            }
+        }
+    }
+
+    fn remove_unleased(&self, dir: &Path, name: &Path) -> u64 {
+        let path = dir.join(name);
+        let leases = self.lock_leases();
+        if leases.count.contains_key(name) {
+            return 0;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else { return 0 };
+        if std::fs::remove_file(&path).is_err() {
+            return 0;
+        }
+        let log = path.with_extension("log");
+        let mut freed = meta.len();
+        if let Ok(meta) = std::fs::metadata(&log) {
+            if std::fs::remove_file(&log).is_ok() {
+                freed += meta.len();
+            }
+        }
+        self.adjust_usage(freed, 0);
+        freed
+    }
+
+    pub(crate) fn debug_stats(&self) -> (u64, u64) {
+        (self.scans.load(Ordering::Relaxed), self.lease_wait_ns.load(Ordering::Relaxed))
+    }
+}
 
 /// Keeps a cached program from being evicted while it is alive.
 #[derive(Debug)]
 pub struct Lease {
-    path: PathBuf,
+    cache: Arc<CacheDirectory>,
+    name: PathBuf,
 }
 
 impl Lease {
-    fn acquire(t: &mut LeaseTable, path: &Path) -> Lease {
-        *t.count.entry(path.to_path_buf()).or_default() += 1;
-        Lease { path: path.to_path_buf() }
-    }
-    /// Never release (checkers / interactors used for the whole session).
-    pub fn keep_forever(self) {
-        std::mem::forget(self);
+    fn acquire(cache: &Arc<CacheDirectory>, table: &mut LeaseTable, name: &Path) -> Lease {
+        *table.count.entry(name.to_path_buf()).or_default() += 1;
+        Lease { cache: cache.clone(), name: name.to_path_buf() }
     }
 }
 
 impl Clone for Lease {
     fn clone(&self) -> Lease {
-        Lease::acquire(&mut LEASES.lock(), &self.path)
+        Lease::acquire(&self.cache, &mut self.cache.lock_leases(), &self.name)
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut t = LEASES.lock();
-        if let Some(c) = t.count.get_mut(&self.path) {
-            *c -= 1;
-            if *c == 0 {
-                t.count.remove(&self.path);
-                t.released.push(self.path.clone());
-            }
-        }
-    }
-}
-
-/// Forget which programs were released (start of a judging session).
-pub fn reset_released() {
-    LEASES.lock().released.clear();
-}
-
-/// Delete unleased programs (and their compile logs) from the cache until
-/// at least `need` bytes are freed: programs judged in this session first,
-/// then the least recently modified. Returns the bytes freed. Files that
-/// cannot be deleted right now are skipped.
-pub fn evict(cache_dir: &Path, need: u64) -> u64 {
-    let mut t = LEASES.lock();
-    let mut order: Vec<PathBuf> = std::mem::take(&mut t.released);
-    let mut rest: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(cache_dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
-                .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
-                .collect()
-        })
-        .unwrap_or_default();
-    rest.sort();
-    order.extend(rest.into_iter().map(|(_, p)| p));
-    let mut seen = std::collections::HashSet::new();
-    let mut freed = 0u64;
-    for p in order {
-        if freed >= need {
-            break;
-        }
-        if !seen.insert(p.clone()) || t.count.contains_key(&p) {
-            continue;
-        }
-        let Ok(m) = std::fs::metadata(&p) else { continue };
-        if std::fs::remove_file(&p).is_ok() {
-            freed += m.len();
-            let log = p.with_extension("log");
-            if let Ok(lm) = std::fs::metadata(&log) {
-                if std::fs::remove_file(&log).is_ok() {
-                    freed += lm.len();
+        let mut table = self.cache.lock_leases();
+        let count = table.count.get_mut(&self.name).expect("live lease");
+        *count -= 1;
+        if *count == 0 {
+            table.count.remove(&self.name);
+            if self.cache.used.get().is_some() {
+                if table.queued.insert(self.name.clone()) {
+                    table.released.push_back(self.name.clone());
                 }
+                self.cache.changes.fetch_add(1, Ordering::Release);
             }
         }
     }
-    freed
+}
+
+/// Files read once, used both to derive the cache key and to stage the build.
+pub(crate) struct BuildInputs {
+    files: Vec<Vec<u8>>,
+}
+
+impl BuildInputs {
+    pub(crate) fn source_hash(&self, req: &BuildRequest, count: usize) -> String {
+        let mut h = blake3::Hasher::new();
+        for ((path, _, _), bytes) in req.files.iter().zip(&self.files).take(count) {
+            hash_source(&mut h, path, bytes);
+        }
+        h.finalize().to_hex()[..32].to_string()
+    }
+}
+
+pub(crate) fn hash_source(h: &mut blake3::Hasher, path: &Path, bytes: &[u8]) {
+    h.update(path.file_name().unwrap_or_default().to_string_lossy().as_bytes());
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
 }
 
 impl BuildRequest {
+    pub(crate) fn read_inputs(&self) -> Result<BuildInputs> {
+        self.read_inputs_with_first(None)
+    }
+
+    pub(crate) fn read_inputs_with_first(&self, mut first: Option<Vec<u8>>) -> Result<BuildInputs> {
+        let files = self
+            .files
+            .iter()
+            .map(|(path, _, _)| {
+                if let Some(bytes) = first.take() {
+                    return Ok(bytes);
+                }
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+            })
+            .collect::<Result<_>>()?;
+        Ok(BuildInputs { files })
+    }
+
     pub fn cache_key(&self, compiler_version: &str) -> Result<String> {
+        Ok(self.key(compiler_version, &self.read_inputs()?))
+    }
+
+    fn key(&self, compiler_version: &str, inputs: &BuildInputs) -> String {
         let mut h = blake3::Hasher::new();
         h.update(self.compiler.path.to_string_lossy().as_bytes());
         h.update(b"\0");
@@ -372,15 +540,14 @@ impl BuildRequest {
         h.update(b"\0");
         h.update(self.extra_args.as_bytes());
         h.update(b"\0strip");
-        for (path, name, main) in &self.files {
+        for ((_, name, main), data) in self.files.iter().zip(&inputs.files) {
             h.update(b"\0file\0");
             h.update(name.as_bytes());
             h.update(&[*main as u8]);
-            let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
             h.update(&(data.len() as u64).to_le_bytes());
-            h.update(&data);
+            h.update(data);
         }
-        Ok(h.finalize().to_hex()[..32].to_string())
+        h.finalize().to_hex()[..32].to_string()
     }
 }
 
@@ -459,32 +626,61 @@ pub fn build(
     cache_dir: &Path,
     limits: &BuildLimits,
 ) -> Result<BuildOutput> {
+    let inputs = req.read_inputs()?;
+    build_with_inputs(worker, req, &inputs, compiler_version, cache_dir, limits)
+}
+
+pub(crate) fn build_with_inputs(
+    worker: &Worker,
+    req: &BuildRequest,
+    inputs: &BuildInputs,
+    compiler_version: &str,
+    cache_dir: &Path,
+    limits: &BuildLimits,
+) -> Result<BuildOutput> {
     let t_enter = std::time::Instant::now();
-    let key = req.cache_key(compiler_version)?;
-    let cached_exe = cache_dir.join(format!("{key}.exe"));
+    let cache = CacheDirectory::open(cache_dir)?;
+    let key = req.key(compiler_version, inputs);
+    let exe_name = PathBuf::from(format!("{key}.exe"));
+    let cached_exe = cache_dir.join(&exe_name);
     let cached_log = cache_dir.join(format!("{key}.log"));
     let cached_fail = cache_dir.join(format!("{key}.fail"));
     // Several workers (the compile pipeline and the judging workers) may
     // ask for the same build; only one compiles, the others wait for it.
-    let _claim = loop {
-        let hit = {
-            let mut t = LEASES.lock();
-            cached_exe.is_file().then(|| Lease::acquire(&mut t, &cached_exe))
-        };
-        if let Some(lease) = hit {
-            return Ok(BuildOutput::Ok { exe: cached_exe, log: read_log(&cached_log), lease, fresh: false });
+    let lookup = || {
+        let mut leases = cache.lock_leases();
+        if cached_exe.is_file() {
+            let lease = Lease::acquire(&cache, &mut leases, &exe_name);
+            drop(leases);
+            Some(BuildOutput::Ok { exe: cached_exe.clone(), log: read_log(&cached_log), lease, fresh: false })
+        } else if cached_fail.is_file() {
+            Some(BuildOutput::Failed { log: read_log(&cached_fail) })
+        } else {
+            None
         }
-        if cached_fail.is_file() {
-            return Ok(BuildOutput::Failed { log: read_log(&cached_fail) });
+    };
+    let _claim = loop {
+        if let Some(hit) = lookup() {
+            return Ok(hit);
         }
         if let Some(c) = Claim::take(&key) {
+            // The previous claim may have finished between lookup and take.
+            if let Some(hit) = lookup() {
+                return Ok(hit);
+            }
             break c;
         }
     };
 
     let dir = worker.fresh_build_dir()?;
     let mut args: Vec<String> = Vec::new();
-    if req.compiler.lang == Lang::Cpp && req.files.iter().any(|(p, _, main)| *main && includes_bits(p)) {
+    if req.compiler.lang == Lang::Cpp
+        && req
+            .files
+            .iter()
+            .zip(&inputs.files)
+            .any(|((_, _, main), data)| *main && data.windows(14).any(|w| w == b"bits/stdc++.h>"))
+    {
         if let Some(pch) = ensure_pch(&req.compiler, compiler_version) {
             // GCC finds bits/stdc++.h.gch here first; with mismatching flags
             // it silently falls back to the real header.
@@ -498,12 +694,12 @@ pub fn build(
     args.push("-s".into());
     args.push("-o".into());
     args.push(OUT_NAME.into());
-    for (src, name, main) in &req.files {
+    for ((_, name, main), data) in req.files.iter().zip(&inputs.files) {
         let dst = dir.join(name);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        retry_io(|| std::fs::copy(src, &dst)).with_context(|| format!("copying {}", src.display()))?;
+        retry_io(|| std::fs::write(&dst, data)).with_context(|| format!("writing {}", dst.display()))?;
         if *main {
             args.push(name.clone());
         }
@@ -550,9 +746,7 @@ pub fn build(
 
     let mut text = read_log(&log_path);
     let out_exe = dir.join(OUT_NAME);
-    std::fs::create_dir_all(cache_dir)?;
     if r.outcome == sandbox::Outcome::Ok && out_exe.is_file() {
-        std::fs::write(&cached_log, &text)?;
         // Move, not copy: a copy is a new file that antivirus software scans
         // again; a moved file keeps its scan result.
         let tmp = cache_dir.join(format!("{key}.{}.tmp", worker.index()));
@@ -564,11 +758,19 @@ pub fn build(
             retry_io(|| std::fs::copy(&out_exe, &tmp)).context("storing compiled program")?;
         }
         let lease = {
-            let mut t = LEASES.lock();
-            retry_io(|| std::fs::rename(&tmp, &cached_exe))
-                .or_else(|e| if cached_exe.is_file() { Ok(()) } else { Err(e) })
-                .context("storing compiled program")?;
-            Lease::acquire(&mut t, &cached_exe)
+            let _write = cache.writes.lock();
+            let mut t = cache.lock_leases();
+            if cached_exe.is_file() {
+                let _ = std::fs::remove_file(&tmp);
+            } else {
+                let size = std::fs::metadata(&tmp)?.len();
+                let old_log = std::fs::metadata(&cached_log).map_or(0, |m| m.len());
+                std::fs::write(&cached_log, &text)?;
+                cache.record_write(old_log, text.len() as u64);
+                retry_io(|| std::fs::rename(&tmp, &cached_exe)).context("storing compiled program")?;
+                cache.record_write(0, size);
+            }
+            Lease::acquire(&cache, &mut t, &exe_name)
         };
         worker.preload(&cached_exe);
         if std::env::var_os("OIJ_DEBUG").is_some() {
@@ -587,15 +789,24 @@ pub fn build(
         if text.trim().is_empty() {
             text = format!("Compiler failed: {}", r.describe());
         }
-        std::fs::write(&cached_fail, &text)?;
+        {
+            let _write = cache.writes.lock();
+            let _leases = cache.lock_leases();
+            let old_size = std::fs::metadata(&cached_fail).map_or(0, |m| m.len());
+            std::fs::write(&cached_fail, &text)?;
+            cache.record_write(old_size, text.len() as u64);
+        }
         Ok(BuildOutput::Failed { log: text })
     }
 }
 
+fn cache_files(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten()
+}
+
 /// Number of files and bytes in a contest's compile cache.
 pub fn cache_usage(cache_dir: &Path) -> (usize, u64) {
-    let Ok(rd) = std::fs::read_dir(cache_dir) else { return (0, 0) };
-    rd.flatten()
+    cache_files(cache_dir)
         .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()))
         .fold((0, 0), |(n, b), m| (n + 1, b + m.len()))
 }
@@ -643,5 +854,37 @@ mod tests {
     fn split() {
         assert_eq!(split_args("-O2  -std=c++17 -DX=\"a b\""), vec!["-O2", "-std=c++17", "-DX=a b"]);
         assert!(split_args("   ").is_empty());
+    }
+
+    #[test]
+    fn eviction_reuses_releases_and_protects_queued_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CacheDirectory::open(dir.path()).unwrap();
+        let ready = Path::new("ready.exe");
+        let finished = Path::new("finished.exe");
+        for name in [ready, finished] {
+            std::fs::write(dir.path().join(name), [0; 100]).unwrap();
+        }
+        cache.track_usage(dir.path());
+        let lease = |name| Lease::acquire(&cache, &mut cache.lock_leases(), name);
+        let queued = lease(ready);
+        drop(lease(finished));
+
+        assert!(cache.make_room(dir.path(), 100, 100));
+        assert!(!dir.path().join(finished).exists());
+        assert_eq!(cache.debug_stats().0, 1, "only the initial usage scan");
+
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                let (cache, dir) = (&cache, &dir);
+                scope.spawn(move || assert!(!cache.make_room(dir.path(), 1, 1)));
+            }
+        });
+        assert_eq!(cache.debug_stats().0, 2, "only one attempt while the ready program is leased");
+        assert_eq!(std::fs::read(dir.path().join(ready)).unwrap(), [0; 100]);
+        drop(queued);
+        assert!(cache.make_room(dir.path(), 1, 1));
+        assert!(!dir.path().join(ready).exists());
+        assert_eq!(cache.debug_stats().0, 2, "newly released program avoids a fallback scan");
     }
 }

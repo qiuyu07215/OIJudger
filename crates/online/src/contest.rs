@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -144,8 +144,14 @@ struct BoardCache {
     public: Option<Arc<Scoreboard>>,
     /// Contestant accounts and frozen-view submissions, for team rows
     /// during the freeze.
-    snapshot: Option<Arc<(Vec<Account>, Vec<Sub>)>>,
-    rows: HashMap<i64, Option<Scoreboard>>,
+    snapshot: Option<Arc<FrozenSnapshot>>,
+}
+
+struct FrozenSnapshot {
+    format: ContestFormat,
+    problems: Vec<BoardProblem>,
+    scoring: scoring::FrozenRows,
+    teams: HashMap<i64, (Account, OnceLock<Row>)>,
 }
 
 const BOARD_MAX_AGE: Duration = Duration::from_secs(5);
@@ -590,8 +596,8 @@ impl OnlineContest {
     }
 
     fn board_cache(&self, frozen: bool) -> MutexGuard<'_, BoardCache> {
-        let gen = self.board_gen.load(Ordering::Acquire);
         let mut c = self.board_cache.lock();
+        let gen = self.board_gen.load(Ordering::Acquire);
         if c.gen != gen || c.frozen != frozen || c.at.is_none_or(|t| t.elapsed() > BOARD_MAX_AGE) {
             *c = BoardCache { gen, frozen, at: Some(Instant::now()), ..Default::default() };
         }
@@ -680,67 +686,47 @@ impl OnlineContest {
                 hidden: b.hidden,
             }));
         }
-        let mut c = self.board_cache(true);
-        if let Some(r) = c.rows.get(&account) {
-            return Ok(r.clone());
-        }
-        let snap = match &c.snapshot {
-            Some(s) => s.clone(),
-            None => {
+        let snapshot = {
+            let mut cache = self.board_cache(true);
+            if let Some(snapshot) = &cache.snapshot {
+                snapshot.clone()
+            } else {
+                let cfg = self.config();
                 let accounts = self.board_accounts()?;
                 let subs = self.scoring_subs(&accounts, true)?;
-                let s = Arc::new((accounts, subs));
-                c.snapshot = Some(s.clone());
-                s
+                let problems = self.board_problems();
+                let names: Vec<_> = problems.iter().map(|p| p.name.as_str()).collect();
+                let scoring = scoring::FrozenRows::new(
+                    accounts.iter().map(|a| a.id),
+                    &names,
+                    subs,
+                    (cfg.format == ContestFormat::Icpc).then(|| Self::icpc_rules(&cfg)),
+                    cfg.ioi_scoring,
+                );
+                let teams = accounts.into_iter().map(|a| (a.id, (a, OnceLock::new()))).collect();
+                let snapshot = Arc::new(FrozenSnapshot { format: cfg.format, problems, scoring, teams });
+                cache.snapshot = Some(snapshot.clone());
+                snapshot
             }
         };
-        let (accounts, subs) = &*snap;
-        let row = self.frozen_team_row(&cfg, accounts, subs, account);
-        c.rows.insert(account, row.clone());
-        Ok(row)
+        Ok(Self::frozen_team_row(&snapshot, account))
     }
 
-    /// Team row during the freeze: everyone else's frozen submissions stay
-    /// hidden, the team's own are shown.
-    fn frozen_team_row(
-        &self,
-        cfg: &OnlineConfig,
-        accounts: &[Account],
-        subs: &[Sub],
-        account: i64,
-    ) -> Option<Scoreboard> {
-        let a = accounts.iter().find(|a| a.id == account)?;
-        let ids: Vec<i64> = accounts.iter().map(|a| a.id).collect();
-        let problems = self.board_problems();
-        let names: Vec<String> = problems.iter().map(|p| p.name.clone()).collect();
-        let subs: Vec<Sub> = subs
-            .iter()
-            .map(|s| {
-                let mut s = s.clone();
-                if s.account == account {
-                    s.hidden = false;
-                }
-                s
-            })
-            .collect();
-        let rows = match cfg.format {
-            ContestFormat::Ioi => scoring::ioi_board(&ids, &names, &subs, cfg.ioi_scoring),
-            _ => scoring::icpc_board(&ids, &names, &subs, &Self::icpc_rules(cfg)),
-        };
-        let rows = rows
-            .into_iter()
-            .filter(|r| r.account == account)
-            .map(|mut row| {
-                row.rank = 0;
-                BoardRow {
-                    username: a.username.clone(),
-                    display_name: if a.display_name.is_empty() { a.username.clone() } else { a.display_name.clone() },
-                    group_name: a.group_name.clone(),
-                    row,
-                }
-            })
-            .collect();
-        Some(Scoreboard { format: cfg.format, problems, rows, frozen: true, hidden: false })
+    fn frozen_team_row(snapshot: &FrozenSnapshot, account: i64) -> Option<Scoreboard> {
+        let (a, cached) = snapshot.teams.get(&account)?;
+        let row = cached.get_or_init(|| snapshot.scoring.row(account).expect("account belongs to the snapshot"));
+        Some(Scoreboard {
+            format: snapshot.format,
+            problems: snapshot.problems.clone(),
+            rows: vec![BoardRow {
+                username: a.username.clone(),
+                display_name: if a.display_name.is_empty() { a.username.clone() } else { a.display_name.clone() },
+                group_name: a.group_name.clone(),
+                row: row.clone(),
+            }],
+            frozen: true,
+            hidden: false,
+        })
     }
 
     /// Submission statistics per problem and contest interval for the

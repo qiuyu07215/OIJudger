@@ -278,6 +278,23 @@ impl Project {
     /// Write the results in `format`; returns warnings (things the format
     /// cannot represent exactly).
     pub fn export(&self, format: ExportFormat, path: &Path, lang: &str) -> Result<Vec<String>> {
+        let lang = export::Lang::from_code(lang);
+        if format == ExportFormat::Csv {
+            let rows = self.ranking()?;
+            let csv = export::to_csv_rows(
+                &self.contest,
+                lang,
+                rows.iter().map(|r| export::CsvRow {
+                    rank: r.rank,
+                    name: &r.contestant,
+                    total: r.total,
+                    time: r.time_ms,
+                    cells: r.cells.iter().map(|c| c.as_ref().map(|s| (s.status, s.score))),
+                }),
+            );
+            std::fs::write(path, csv)?;
+            return Ok(Vec::new());
+        }
         let results = self.store.lock().load_all()?;
         if format == ExportFormat::Cdf {
             return lemon_import::export::write_cdf(path, &self.contest, &self.dir, &self.contestants, &results);
@@ -289,14 +306,13 @@ impl Project {
             contestants: &self.contestants,
             results: &results,
             stats: &stats,
-            lang: export::Lang::from_code(lang),
+            lang,
         };
         match format {
-            ExportFormat::Csv => std::fs::write(path, export::to_csv(&d))?,
             ExportFormat::Xlsx => export::to_xlsx(&d, path)?,
             ExportFormat::Html => std::fs::write(path, export::to_html(&d, true))?,
             ExportFormat::HtmlBrief => std::fs::write(path, export::to_html(&d, false))?,
-            ExportFormat::Cdf => unreachable!(),
+            ExportFormat::Csv | ExportFormat::Cdf => unreachable!(),
         }
         Ok(Vec::new())
     }

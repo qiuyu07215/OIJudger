@@ -322,10 +322,14 @@ pub fn fmt_score(x: f64) -> String {
 }
 
 fn cell_text(r: Option<&ProblemResult>, lang: Lang) -> String {
-    match r {
+    score_text(r.map(|r| (r.status, r.score)), lang)
+}
+
+fn score_text(cell: Option<(Status, f64)>, lang: Lang) -> String {
+    match cell {
         None => lang.t("notjudged").into(),
-        Some(r) => match r.status {
-            Status::Judged => fmt_score(r.score),
+        Some((status, score)) => match status {
+            Status::Judged => fmt_score(score),
             Status::NoSource => lang.t("missing").into(),
             Status::CompileError => lang.t("ce").into(),
             Status::SystemError => lang.t("se").into(),
@@ -343,16 +347,40 @@ fn csv_field(s: &str) -> String {
 
 /// CSV with a UTF-8 BOM so Excel detects the encoding.
 pub fn to_csv(d: &ExportData) -> String {
-    let l = d.lang;
+    to_csv_rows(
+        d.contest,
+        d.lang,
+        ranking(d).into_iter().map(|r| CsvRow {
+            rank: r.rank,
+            name: r.name,
+            total: r.total,
+            time: r.time,
+            cells: r.cells.into_iter().map(|c| c.map(|c| (c.status, c.score))),
+        }),
+    )
+}
+
+pub struct CsvRow<'a, I> {
+    pub rank: usize,
+    pub name: &'a str,
+    pub total: f64,
+    pub time: u64,
+    pub cells: I,
+}
+
+pub fn to_csv_rows<'a, I>(contest: &Contest, l: Lang, rows: impl IntoIterator<Item = CsvRow<'a, I>>) -> String
+where
+    I: IntoIterator<Item = Option<(Status, f64)>>,
+{
     let mut out = String::from("\u{feff}");
     let mut header = vec![l.t("rank").to_string(), l.t("contestant").to_string(), l.t("total").to_string()];
-    header.extend(d.contest.problems.iter().map(|p| p.display_title().to_string()));
+    header.extend(contest.problems.iter().map(|p| p.display_title().to_string()));
     header.push(l.t("time").to_string());
     out.push_str(&header.iter().map(|h| csv_field(h)).collect::<Vec<_>>().join(","));
     out.push_str("\r\n");
-    for r in ranking(d) {
+    for r in rows {
         let mut f = vec![r.rank.to_string(), csv_field(r.name), fmt_score(r.total)];
-        f.extend(r.cells.iter().map(|c| csv_field(&cell_text(*c, l))));
+        f.extend(r.cells.into_iter().map(|c| csv_field(&score_text(c, l))));
         f.push(r.time.to_string());
         out.push_str(&f.join(","));
         out.push_str("\r\n");

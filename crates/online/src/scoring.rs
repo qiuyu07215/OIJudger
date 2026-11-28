@@ -91,11 +91,11 @@ fn group<'a>(subs: &'a [Sub]) -> HashMap<(i64, &'a str), Vec<&'a Sub>> {
 /// ICPC cell from one team's submissions on one problem (sorted by time).
 /// After a pending submission everything is pending: its result decides
 /// whether later ones count. Returns the cell and the accept time in ms.
-fn icpc_cell(subs: &[&Sub], rules: &IcpcRules) -> (Cell, i64) {
+fn icpc_cell<'a>(subs: impl IntoIterator<Item = &'a Sub>, rules: &IcpcRules, reveal: bool) -> (Cell, i64) {
     let mut c = Cell::default();
     let mut rejected = 0u32;
     for s in subs {
-        let outcome = if s.hidden { Outcome::Pending } else { s.outcome };
+        let outcome = if s.hidden && !reveal { Outcome::Pending } else { s.outcome };
         if c.pending > 0 {
             c.pending += 1;
             continue;
@@ -121,9 +121,7 @@ fn icpc_cell(subs: &[&Sub], rules: &IcpcRules) -> (Cell, i64) {
 }
 
 fn icpc_rank(rows: &mut [Row]) {
-    rows.sort_by(|a, b| {
-        b.solved.cmp(&a.solved).then(a.penalty.cmp(&b.penalty)).then(a.last_ac_ms.cmp(&b.last_ac_ms))
-    });
+    rows.sort_by(|a, b| b.solved.cmp(&a.solved).then(a.penalty.cmp(&b.penalty)).then(a.last_ac_ms.cmp(&b.last_ac_ms)));
     let mut rank = 0;
     for i in 0..rows.len() {
         let tie = i > 0 && {
@@ -160,7 +158,8 @@ pub fn icpc_board(accounts: &[i64], problems: &[String], subs: &[Sub], rules: &I
         let mut cells = Vec::with_capacity(problems.len());
         let mut ac = Vec::with_capacity(problems.len());
         for (pi, p) in problems.iter().enumerate() {
-            let (c, t) = groups.get(&(a, p.as_str())).map(|v| icpc_cell(v, rules)).unwrap_or_default();
+            let (c, t) =
+                groups.get(&(a, p.as_str())).map(|v| icpc_cell(v.iter().copied(), rules, false)).unwrap_or_default();
             if c.solved {
                 first[pi] = Some(first[pi].map_or(t, |f: i64| f.min(t)));
             }
@@ -187,44 +186,122 @@ pub fn ioi_board(accounts: &[i64], problems: &[String], subs: &[Sub], scoring: I
     let mut rows: Vec<Row> = accounts
         .iter()
         .map(|&a| {
-            let cells: Vec<Cell> = problems
-                .iter()
-                .map(|p| {
-                    let mut c = Cell::default();
-                    let Some(v) = groups.get(&(a, p.as_str())) else { return c };
-                    let mut best_sub: Option<f64> = None;
-                    let mut per_subtask: Vec<f64> = Vec::new();
-                    for s in v {
-                        c.attempts += 1;
-                        let outcome = if s.hidden { Outcome::Pending } else { s.outcome };
-                        match outcome {
-                            Outcome::Pending | Outcome::Error => c.pending += 1,
-                            Outcome::CompileError => best_sub = Some(best_sub.unwrap_or(0.0)),
-                            Outcome::Accepted | Outcome::Rejected => {
-                                best_sub = Some(best_sub.map_or(s.score, |b| b.max(s.score)));
-                                if per_subtask.len() < s.subtask_scores.len() {
-                                    per_subtask.resize(s.subtask_scores.len(), 0.0);
-                                }
-                                for (b, &x) in per_subtask.iter_mut().zip(&s.subtask_scores) {
-                                    *b = b.max(x);
-                                }
-                            }
-                        }
-                    }
-                    c.score = best_sub.map(|b| match scoring {
-                        IoiScoring::MaxSubmission => b,
-                        IoiScoring::MaxSubtask => round2(per_subtask.iter().sum::<f64>()).max(b),
-                    });
-                    c.solved = false;
-                    c
-                })
-                .collect();
-            let total = round2(cells.iter().filter_map(|c| c.score).sum());
-            Row { account: a, rank: 0, solved: 0, penalty: 0, last_ac_ms: 0, total, cells }
+            ioi_row(
+                a,
+                problems.iter().map(|p| groups.get(&(a, p.as_str())).into_iter().flatten().copied()),
+                scoring,
+                false,
+            )
         })
         .collect();
     score_rank(&mut rows);
     rows
+}
+
+fn ioi_row<'a, I>(account: i64, problems: impl IntoIterator<Item = I>, scoring: IoiScoring, reveal: bool) -> Row
+where
+    I: IntoIterator<Item = &'a Sub>,
+{
+    let cells: Vec<Cell> = problems
+        .into_iter()
+        .map(|subs| {
+            let mut c = Cell::default();
+            let mut best_sub: Option<f64> = None;
+            let mut per_subtask: Vec<f64> = Vec::new();
+            for s in subs {
+                c.attempts += 1;
+                let outcome = if s.hidden && !reveal { Outcome::Pending } else { s.outcome };
+                match outcome {
+                    Outcome::Pending | Outcome::Error => c.pending += 1,
+                    Outcome::CompileError => best_sub = Some(best_sub.unwrap_or(0.0)),
+                    Outcome::Accepted | Outcome::Rejected => {
+                        best_sub = Some(best_sub.map_or(s.score, |b| b.max(s.score)));
+                        if per_subtask.len() < s.subtask_scores.len() {
+                            per_subtask.resize(s.subtask_scores.len(), 0.0);
+                        }
+                        for (b, &x) in per_subtask.iter_mut().zip(&s.subtask_scores) {
+                            *b = b.max(x);
+                        }
+                    }
+                }
+            }
+            c.score = best_sub.map(|b| match scoring {
+                IoiScoring::MaxSubmission => b,
+                IoiScoring::MaxSubtask => round2(per_subtask.iter().sum::<f64>()).max(b),
+            });
+            c
+        })
+        .collect();
+    let total = round2(cells.iter().filter_map(|c| c.score).sum());
+    Row { account, rank: 0, solved: 0, penalty: 0, last_ac_ms: 0, total, cells }
+}
+
+/// Submissions indexed by team and problem for the frozen team's own view.
+pub(crate) struct FrozenRows {
+    teams: HashMap<i64, Vec<Vec<Sub>>>,
+    scoring: FrozenScoring,
+}
+
+enum FrozenScoring {
+    Icpc(IcpcRules, Vec<Option<i64>>),
+    Ioi(IoiScoring),
+}
+
+impl FrozenRows {
+    pub(crate) fn new(
+        accounts: impl IntoIterator<Item = i64>,
+        problems: &[&str],
+        subs: Vec<Sub>,
+        icpc: Option<IcpcRules>,
+        ioi: IoiScoring,
+    ) -> Self {
+        let mut teams: HashMap<_, _> = accounts.into_iter().map(|a| (a, vec![Vec::new(); problems.len()])).collect();
+        let indices: HashMap<_, _> = problems.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+        for s in subs {
+            if let (Some(team), Some(&i)) = (teams.get_mut(&s.account), indices.get(s.problem.as_str())) {
+                team[i].push(s);
+            }
+        }
+        for subs in teams.values_mut().flatten() {
+            subs.sort_by_key(|s| (s.time_ms, s.id));
+        }
+        let scoring = if let Some(rules) = icpc {
+            let mut first = vec![None; problems.len()];
+            for cells in teams.values() {
+                for (first, subs) in first.iter_mut().zip(cells) {
+                    let (cell, time) = icpc_cell(subs, &rules, false);
+                    if cell.solved {
+                        *first = Some(first.map_or(time, |f: i64| f.min(time)));
+                    }
+                }
+            }
+            FrozenScoring::Icpc(rules, first)
+        } else {
+            FrozenScoring::Ioi(ioi)
+        };
+        Self { teams, scoring }
+    }
+
+    pub(crate) fn row(&self, account: i64) -> Option<Row> {
+        let team = self.teams.get(&account)?;
+        Some(match &self.scoring {
+            FrozenScoring::Ioi(scoring) => ioi_row(account, team, *scoring, true),
+            FrozenScoring::Icpc(rules, first) => {
+                let (cells, times): (Vec<_>, Vec<_>) = team
+                    .iter()
+                    .zip(first)
+                    .map(|(subs, first)| {
+                        let (mut cell, time) = icpc_cell(subs, rules, true);
+                        cell.first = cell.solved && first.is_none_or(|f| time <= f);
+                        (cell, time)
+                    })
+                    .unzip();
+                let mut row = Row { account, rank: 0, solved: 0, penalty: 0, last_ac_ms: 0, total: 0.0, cells };
+                icpc_totals(&mut row, rules, &times);
+                row
+            }
+        })
+    }
 }
 
 /// Board from final scores (OI after judging): `scores[(account, problem)]`.
@@ -277,10 +354,14 @@ pub struct ResolveStep {
 /// penalty, last accept) yields the final board.
 pub fn resolve(accounts: &[i64], problems: &[String], subs: &[Sub], rules: &IcpcRules) -> (Vec<Row>, Vec<ResolveStep>) {
     let frozen = icpc_board(accounts, problems, subs, rules);
-    let revealed: Vec<Sub> = subs.iter().cloned().map(|mut s| {
-        s.hidden = false;
-        s
-    }).collect();
+    let revealed: Vec<Sub> = subs
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            s.hidden = false;
+            s
+        })
+        .collect();
     let groups = group(&revealed);
     // "First to solve" as on the final board (a frozen accept can be the first).
     let final_first: HashMap<i64, Vec<bool>> = icpc_board(accounts, problems, &revealed, rules)
@@ -294,7 +375,12 @@ pub fn resolve(accounts: &[i64], problems: &[String], subs: &[Sub], rules: &Icpc
     for r in &rows {
         let v = problems
             .iter()
-            .map(|p| frozen_groups.get(&(r.account, p.as_str())).map(|v| icpc_cell(v, rules).1).unwrap_or(0))
+            .map(|p| {
+                frozen_groups
+                    .get(&(r.account, p.as_str()))
+                    .map(|v| icpc_cell(v.iter().copied(), rules, false).1)
+                    .unwrap_or(0)
+            })
             .collect();
         ac.insert(r.account, v);
     }
@@ -303,8 +389,10 @@ pub fn resolve(accounts: &[i64], problems: &[String], subs: &[Sub], rules: &Icpc
         let Some(ri) = rows.iter().rposition(|r| r.cells.iter().any(|c| c.pending > 0)) else { break };
         let pi = rows[ri].cells.iter().position(|c| c.pending > 0).unwrap();
         let account = rows[ri].account;
-        let (mut cell, t) =
-            groups.get(&(account, problems[pi].as_str())).map(|v| icpc_cell(v, rules)).unwrap_or_default();
+        let (mut cell, t) = groups
+            .get(&(account, problems[pi].as_str()))
+            .map(|v| icpc_cell(v.iter().copied(), rules, false))
+            .unwrap_or_default();
         cell.first = final_first.get(&account).is_some_and(|f| f[pi]);
         let times = ac.get_mut(&account).unwrap();
         times[pi] = t;
@@ -410,10 +498,14 @@ mod tests {
         assert_eq!(steps.iter().map(|s| (s.account, s.problem)).collect::<Vec<_>>(), vec![(3, 0), (2, 1), (1, 1)]);
         assert_eq!((steps[1].solved, steps[1].penalty), (2, 270));
 
-        let open: Vec<Sub> = subs.iter().cloned().map(|mut s| {
-            s.hidden = false;
-            s
-        }).collect();
+        let open: Vec<Sub> = subs
+            .iter()
+            .cloned()
+            .map(|mut s| {
+                s.hidden = false;
+                s
+            })
+            .collect();
         let fin = icpc_board(&[1, 2, 3], &probs(), &open, &R);
         assert_eq!(fin.iter().map(|r| r.account).collect::<Vec<_>>(), vec![2, 1, 3]);
     }
@@ -448,5 +540,54 @@ mod tests {
         m.insert((3, "A".to_string()), 40.0);
         let rows = score_board(&[1, 2, 3], &["A".to_string()], &m);
         assert_eq!(rows.iter().map(|r| r.rank).collect::<Vec<_>>(), vec![1, 1, 3]);
+    }
+
+    #[test]
+    fn frozen_rows_match_full_boards_with_only_the_requesting_team_revealed() {
+        use Outcome::*;
+        let mut subs = vec![
+            sub(1, 1, "A", 10, Accepted),
+            sub(2, 2, "A", 10, Accepted),
+            sub(3, 3, "A", 5, Rejected),
+            sub(4, 3, "A", 10, Accepted),
+            sub(5, 1, "B", 20, Rejected),
+            sub(6, 1, "B", 30, Accepted),
+            sub(7, 2, "B", 15, Accepted),
+            sub(8, 3, "B", 15, Pending),
+            sub(9, 3, "B", 30, Accepted),
+            sub(10, 4, "A", 10, CompileError),
+        ];
+        for i in [3, 5, 6, 7, 8, 9] {
+            subs[i].hidden = true;
+        }
+        subs[4].score = 30.0;
+        subs[4].subtask_scores = vec![30.0, 0.0];
+        subs[5].score = 40.0;
+        subs[5].subtask_scores = vec![0.0, 40.0];
+        let accounts = [1, 2, 3, 4, 5];
+        let problems = probs();
+        let names = ["A", "B"];
+        let icpc = FrozenRows::new(accounts, &names, subs.clone(), Some(R.clone()), IoiScoring::MaxSubmission);
+        let ioi = FrozenRows::new(accounts, &names, subs.clone(), None, IoiScoring::MaxSubtask);
+        for account in accounts {
+            let mut visible = subs.clone();
+            for s in visible.iter_mut().filter(|s| s.account == account) {
+                s.hidden = false;
+            }
+            let own = |rows: Vec<Row>| {
+                let mut row = rows.into_iter().find(|r| r.account == account).unwrap();
+                row.rank = 0;
+                row
+            };
+            assert_eq!(icpc.row(account).unwrap(), own(icpc_board(&accounts, &problems, &visible, &R)));
+            assert_eq!(
+                ioi.row(account).unwrap(),
+                own(ioi_board(&accounts, &problems, &visible, IoiScoring::MaxSubtask))
+            );
+        }
+        assert!(icpc.row(3).unwrap().cells[0].first, "a revealed accept can tie for first");
+        assert!(icpc.row(1).unwrap().cells[1].first, "another team's frozen accept stays hidden");
+        assert_eq!(ioi.row(1).unwrap().cells[1].score, Some(70.0));
+        assert!(icpc.row(999).is_none());
     }
 }
