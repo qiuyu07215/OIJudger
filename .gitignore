@@ -8,3 +8,5 @@ node_modules/
 /app/src-tauri/gen
 
 /app/web/dist
+/docs/
+/.claude/launch.json
