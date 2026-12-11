@@ -9,6 +9,7 @@ mod api;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -30,8 +31,9 @@ const COOKIE: &str = "oij_session";
 pub struct AppState {
     pub contest: Arc<OnlineContest>,
     pub events: broadcast::Sender<Notice>,
-    /// Failed logins per IP: (count, window start ms).
-    login_failures: Mutex<HashMap<String, (u32, i64)>>,
+    /// Failed or in-progress logins per IP and their window start.
+    login_attempts: Mutex<HashMap<String, (u32, Instant)>>,
+    password_checks: Arc<tokio::sync::Semaphore>,
     /// Single-use login tokens (desktop app opening the jury pages).
     one_time: Mutex<HashMap<String, (i64, i64)>>,
     /// Running "judge after the contest" (OI).
@@ -78,7 +80,8 @@ impl AppState {
         Arc::new(AppState {
             contest,
             events,
-            login_failures: Mutex::new(HashMap::new()),
+            login_attempts: Mutex::new(HashMap::new()),
+            password_checks: Arc::new(tokio::sync::Semaphore::new(4)),
             one_time: Mutex::new(HashMap::new()),
             offline_judging: Mutex::new(None),
             closing: tokio::sync::watch::channel(false).0,
@@ -130,6 +133,42 @@ impl AppState {
         let (id, exp) = self.one_time.lock().remove(token)?;
         (exp > now).then_some(id)
     }
+
+    fn reserve_login(&self, ip: &str) -> ApiResult<Instant> {
+        const WINDOW: Duration = Duration::from_secs(60);
+        const MAX_ADDRESSES: usize = 4096;
+        let now = Instant::now();
+        let mut attempts = self.login_attempts.lock();
+        if attempts.len() >= MAX_ADDRESSES && !attempts.contains_key(ip) {
+            attempts.retain(|_, (_, since)| now.saturating_duration_since(*since) < WINDOW);
+            if attempts.len() >= MAX_ADDRESSES {
+                return Err(login_throttled());
+            }
+        }
+        let entry = attempts.entry(ip.to_owned()).or_insert((0, now));
+        if now.saturating_duration_since(entry.1) >= WINDOW {
+            *entry = (0, now);
+        }
+        if entry.0 >= 10 {
+            return Err(login_throttled());
+        }
+        entry.0 += 1;
+        Ok(entry.1)
+    }
+
+    fn successful_login(&self, ip: &str, window: Instant) {
+        let mut attempts = self.login_attempts.lock();
+        if let Some((count, _)) = attempts.get_mut(ip).filter(|entry| entry.1 == window) {
+            *count -= 1;
+            if *count == 0 {
+                attempts.remove(ip);
+            }
+        }
+    }
+}
+
+fn login_throttled() -> ApiError {
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "too many login attempts; try again later")
 }
 
 /// A running server.
@@ -197,11 +236,15 @@ async fn csrf_guard(req: axum::extract::Request, next: axum::middleware::Next) -
 }
 
 async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let api = req.uri().path().starts_with("/api/");
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
-    h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    if api {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     res
 }
 
@@ -271,7 +314,8 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> ApiError {
-        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("{e:#}"))
+        eprintln!("Online contest request failed: {e:#}");
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "request failed")
     }
 }
 
@@ -367,7 +411,8 @@ impl FromRequestParts<State> for Staff {
 }
 
 fn session_cookie(token: &str) -> HeaderValue {
-    HeaderValue::from_str(&format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400"))
+    let max_age = online::db::SESSION_MAX_AGE_SECS;
+    HeaderValue::from_str(&format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"))
         .expect("valid cookie")
 }
 

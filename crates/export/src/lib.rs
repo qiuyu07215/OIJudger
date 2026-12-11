@@ -345,6 +345,16 @@ fn csv_field(s: &str) -> String {
     }
 }
 
+/// Serialize untrusted text as a literal cell when a CSV is opened in a spreadsheet.
+pub fn csv_text_field(s: &str) -> String {
+    let first = s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if first.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠']) || s.starts_with(['\t', '\r', '\n']) {
+        csv_field(&format!("'{s}"))
+    } else {
+        csv_field(s)
+    }
+}
+
 /// CSV with a UTF-8 BOM so Excel detects the encoding.
 pub fn to_csv(d: &ExportData) -> String {
     to_csv_rows(
@@ -376,10 +386,10 @@ where
     let mut header = vec![l.t("rank").to_string(), l.t("contestant").to_string(), l.t("total").to_string()];
     header.extend(contest.problems.iter().map(|p| p.display_title().to_string()));
     header.push(l.t("time").to_string());
-    out.push_str(&header.iter().map(|h| csv_field(h)).collect::<Vec<_>>().join(","));
+    out.push_str(&header.iter().map(|h| csv_text_field(h)).collect::<Vec<_>>().join(","));
     out.push_str("\r\n");
     for r in rows {
-        let mut f = vec![r.rank.to_string(), csv_field(r.name), fmt_score(r.total)];
+        let mut f = vec![r.rank.to_string(), csv_text_field(r.name), fmt_score(r.total)];
         f.extend(r.cells.into_iter().map(|c| csv_field(&score_text(c, l))));
         f.push(r.time.to_string());
         out.push_str(&f.join(","));
@@ -778,5 +788,12 @@ mod tests {
         let p = tmp.path().join("r.xlsx");
         to_xlsx(&d, &p).unwrap();
         assert!(std::fs::metadata(&p).unwrap().len() > 1000);
+    }
+
+    #[test]
+    fn csv_keeps_formula_like_names_as_text() {
+        assert_eq!(csv_text_field("=2+2"), "'=2+2");
+        assert_eq!(csv_text_field("  @team,west"), "\"'  @team,west\"");
+        assert_eq!(csv_text_field("张三"), "张三");
     }
 }

@@ -6,6 +6,7 @@
 //! directly instead of copying answers around.
 
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::Result;
@@ -34,8 +35,11 @@ impl Default for CheckerLimits {
 }
 
 fn read_text(p: &Path, max: usize) -> String {
-    let data = std::fs::read(p).unwrap_or_default();
-    String::from_utf8_lossy(&data[..data.len().min(max)]).trim().to_string()
+    let mut data = Vec::new();
+    if let Ok(file) = File::open(p) {
+        let _ = file.take(max as u64).read_to_end(&mut data);
+    }
+    String::from_utf8_lossy(&data).trim().to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -51,7 +55,7 @@ pub fn run_checker(
     runtime_path: &std::ffi::OsStr,
 ) -> Result<CheckerOutcome> {
     let dir = worker.check_dir();
-    worker.clean_dir(&dir, &[])?;
+    worker.clean_dir(&dir)?;
     let out_file = dir.join("__oij_checker_stdout");
     let err_file = dir.join("__oij_checker_stderr");
     let score_file = dir.join("__oij_score");
@@ -59,7 +63,7 @@ pub fn run_checker(
 
     let mut l = sandbox::Limits::program(limits.cpu_ms, limits.memory_mb << 20);
     l.output_bytes = 64 << 20;
-    l.watch_files = vec![out_file.clone(), err_file.clone()];
+    l.watch_files = vec![out_file.clone(), err_file.clone(), score_file.clone(), msg_file.clone()];
     let mut spec = sandbox::RunSpec::new(exe, &dir, l);
     if !runtime_path.is_empty() {
         spec.env.push(("PATH".into(), runtime_path.into()));

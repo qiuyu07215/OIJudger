@@ -74,7 +74,7 @@ impl Ctx<'_> {
     fn run(&self, name: &str, args: &[String], limits: Limits, patch_stack: bool) -> Result<(RunResult, String)> {
         let exe = self.compile(name)?.map_err(|log| anyhow::anyhow!("compile {name} failed:\n{log}"))?;
         let dir = self.worker.run_dir();
-        self.worker.clean_dir(&dir, &[])?;
+        self.worker.clean_dir(&dir)?;
         let prog = dir.join("probe.exe");
         std::fs::copy(&exe, &prog)?;
         if patch_stack {
@@ -130,7 +130,7 @@ pub fn run(settings: &AppSettings, report: &mut dyn FnMut(&ProbeReport)) -> Resu
         std::fs::write(&input, "20 22")?;
         let exe = ctx.compile("aplusb")?.map_err(anyhow::Error::msg)?;
         let dir = ctx.worker.run_dir();
-        ctx.worker.clean_dir(&dir, &[])?;
+        ctx.worker.clean_dir(&dir)?;
         std::fs::copy(&exe, dir.join("p.exe"))?;
         let out = dir.join("out.txt");
         let mut spec = RunSpec::new(dir.join("p.exe"), &dir, lim());
@@ -168,7 +168,7 @@ int main() { long long a, b; std::cin >> a >> b;              std::cout << std::
         let input = ctx.secret_dir.join("in.txt");
         std::fs::write(&input, "20 22")?;
         let dir = ctx.worker.run_dir();
-        ctx.worker.clean_dir(&dir, &[])?;
+        ctx.worker.clean_dir(&dir)?;
         std::fs::copy(&exe, dir.join("d.exe"))?;
         let out = dir.join("out.txt");
         let mut spec = RunSpec::new(dir.join("d.exe"), &dir, lim())

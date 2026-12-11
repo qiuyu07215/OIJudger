@@ -158,9 +158,17 @@ fn answer_file_name(problem: &Problem, case: &Case) -> String {
 }
 
 fn tail(path: &Path, max: usize) -> String {
-    let data = std::fs::read(path).unwrap_or_default();
-    let start = data.len().saturating_sub(max);
-    String::from_utf8_lossy(&data[start..]).trim().to_string()
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = File::open(path)?;
+        let start = file.metadata()?.len().saturating_sub(max as u64);
+        file.seek(SeekFrom::Start(start))?;
+        let mut data = Vec::new();
+        file.take(max as u64).read_to_end(&mut data)?;
+        Ok(data)
+    };
+    let data = if sandbox::is_single_link_file(path) { read().unwrap_or_default() } else { Vec::new() };
+    String::from_utf8_lossy(&data).trim().to_string()
 }
 
 fn case_result(case: &Case, verdict: Verdict, ratio: f64, message: impl Into<String>) -> CaseResult {
@@ -239,10 +247,8 @@ fn judge_with(
 }
 
 enum Runner {
-    /// Program `exe` in the run directory. `keep` lists every executable
-    /// that must survive cleaning between cases; `procs` is the process
-    /// limit (more than one for multi-program communication).
-    Program { exe: String, keep: Vec<String>, procs: u32 },
+    /// A cached executable, or a grader with programs staged for each case.
+    Program { exe: String, programs: Vec<(PathBuf, String, Lease)> },
     /// Answer files submitted by the contestant.
     Answers,
 }
@@ -307,22 +313,11 @@ fn judge_inner(
                 worker.fresh_run_dir()?;
                 // Run the cached program in place to avoid rescanning a copy.
                 _exe_grant = Some(ExeGrant::new(worker, &exe)?);
-                Runner::Program { exe: exe.to_string_lossy().into_owned(), keep: Vec::new(), procs: 1 }
+                Runner::Program { exe: exe.to_string_lossy().into_owned(), programs: Vec::new() }
             }
             Ok(CompiledProgram::Multi { programs, log }) => {
                 compile_log = log;
-                let run_dir = worker.fresh_run_dir()?;
-                let mut keep = Vec::new();
-                for (exe, name, _lease) in programs {
-                    let dst = run_dir.join(&name);
-                    retry_io(|| std::fs::copy(&exe, &dst)).with_context(|| format!("copying {}", exe.display()))?;
-                    if ctx.settings.patch_stack {
-                        sandbox::set_stack_reserve(&dst, problem.max_memory_mb() << 20)?;
-                    }
-                    keep.push(name);
-                }
-                let procs = keep.len() as u32 + 1;
-                Runner::Program { exe: "grader.exe".into(), keep, procs }
+                Runner::Program { exe: "grader.exe".into(), programs }
             }
         }
     };
@@ -364,8 +359,8 @@ fn judge_inner(
             };
             let r = if rerun {
                 let r = match &runner {
-                    Runner::Program { exe, keep, procs } => {
-                        run_case(ctx, worker, problem, &tools, exe, keep, *procs, st.score, st, case)
+                    Runner::Program { exe, programs } => {
+                        run_case(ctx, worker, problem, &tools, exe, programs, st.score, st, case)
                     }
                     Runner::Answers => answer_case(ctx, worker, contestant, problem, &tools, st.score, case),
                 }
@@ -638,8 +633,7 @@ fn run_case(
     problem: &Problem,
     tools: &ProblemTools,
     exe: &str,
-    keep: &[String],
-    procs: u32,
+    programs: &[(PathBuf, String, Lease)],
     full: f64,
     st: &crate::model::Subtask,
     case: &Case,
@@ -652,12 +646,26 @@ fn run_case(
     if !answer.is_file() {
         return Ok(case_result(case, Verdict::SystemError, 0.0, format!("Answer file not found: {}", case.output)));
     }
-    let run_dir = worker.run_dir();
-    let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
-    worker.clean_dir(&run_dir, &keep)?;
+    let run_dir = if programs.is_empty() {
+        let dir = worker.run_dir();
+        worker.clean_dir(&dir)?;
+        dir
+    } else {
+        // All programs share a writable directory. Restore executable images
+        // from the leased cache before every case.
+        let dir = worker.fresh_run_dir()?;
+        for (exe, name, _) in programs {
+            let dst = dir.join(name);
+            retry_io(|| std::fs::copy(exe, &dst)).with_context(|| format!("copying {}", exe.display()))?;
+            if ctx.settings.patch_stack {
+                sandbox::set_stack_reserve(&dst, problem.max_memory_mb() << 20)?;
+            }
+        }
+        dir
+    };
 
     let mut limits = sandbox::Limits::program(st.time_ms, st.memory_mb << 20);
-    limits.max_processes = procs.max(1);
+    limits.max_processes = programs.len().saturating_add(1) as u32;
     limits.output_bytes = ctx.settings.output_limit_mb << 20;
     limits.affinity = worker.affinity();
     let stderr_path = run_dir.join(STDERR_NAME);
@@ -684,6 +692,7 @@ fn run_case(
     spec.limits.watch_files.push(output.clone());
 
     let r = worker.container().run(spec)?;
+    anyhow::ensure!(sandbox::is_plain_dir(&run_dir), "contestant scratch directory changed unexpectedly");
     if std::env::var_os("OIJ_DEBUG").is_some() {
         eprintln!(
             "[w{}] run {}: {:?} wall {} ms cpu {} ms",
@@ -707,7 +716,7 @@ fn run_case(
         cr.message = failure_message(&r, &stderr_path);
         return Ok(cr);
     }
-    if !output.is_file() {
+    if !sandbox::is_single_link_file(&output) {
         cr.verdict = Verdict::NoOutput;
         cr.message = format!("Output file {} not found", problem.output_file());
         return Ok(cr);
@@ -766,7 +775,7 @@ fn run_interactive(
     answer: &Path,
 ) -> Result<CaseResult> {
     let check_dir = worker.check_dir();
-    worker.clean_dir(&check_dir, &[])?;
+    worker.clean_dir(&check_dir)?;
     let tout = check_dir.join("__oij_tout");
     let ierr = check_dir.join("__oij_interactor_stderr");
 
@@ -800,6 +809,7 @@ fn run_interactive(
         let c = cchild.wait();
         (c, h.join().expect("interactor wait thread"))
     });
+    anyhow::ensure!(sandbox::is_plain_dir(&worker.run_dir()), "contestant scratch directory changed unexpectedly");
 
     let mut res = CaseResult {
         input: case.input.clone(),

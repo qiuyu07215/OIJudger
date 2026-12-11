@@ -16,6 +16,4 @@ log.workspace = true
 blake3.workspace = true
 memmap2.workspace = true
 parking_lot.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true

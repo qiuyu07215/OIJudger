@@ -39,7 +39,7 @@ pub fn valid_username(s: &str) -> bool {
         && s.len() <= 32
         && !s.starts_with('.')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        && !matches!(s.to_ascii_lowercase().as_str(), "con" | "prn" | "aux" | "nul")
+        && judge_core::model::valid_file_name(s)
 }
 
 /// One line of an account list: `username,display name,group,seat[,password]`

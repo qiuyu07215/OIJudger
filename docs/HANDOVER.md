@@ -180,7 +180,7 @@ cargo build --release -p oijudger -p oij --features oijudger/custom-protocol
   4. 不再复制到运行目录，也不再事后修改 PE 头。
 - **坑：低完整性标签。** 沙箱里的链接器生成的文件带有 Low 完整性标签。直接移动会保留这个标签，Windows 从带 Low 标签的文件启动程序时会降为 Low 完整性，结果可信的校验器写不出结果。所以入缓存时要用 `sandbox::reset_acl` 重置 ACL 并去掉标签。
 - 预编译 `bits/stdc++.h`：
-  - 按“编译器 + 版本 + 参数”在 `%LOCALAPPDATA%\OIJudger\pch\<key>\` 生成一次，通过 `-I` 让 GCC 优先找到 `.gch`。
+  - 按“编译器 + 版本 + 参数”在编译 AppContainer 中生成，由宿主发布到 `%LOCALAPPDATA%\OIJudger\pch-sandboxed\<key>\`。普通编译通过 `-I` 让 GCC 优先找到 `.gch`。
   - 参数不匹配时，GCC 会静默改用原头文件。
 - 编译时总是加 `-s` 去掉符号表：静态链接的程序约小 60%（scanf 程序 575 KB → 248 KB，iostream 程序 2.5 MB → 1.0 MB），运行行为不变。缓存键里有 `strip` 标记，与旧缓存区分开。
 - **缓存上限**（`Settings::cache_limit_mb`，默认 10 GB，仅在编译与评测同时进行时生效）：

@@ -36,6 +36,64 @@ fn team(c: &OnlineContest, name: &str) -> Account {
     c.db.account(id).unwrap().unwrap()
 }
 
+#[test]
+fn submission_interval_applies_to_concurrent_submissions() {
+    let (_tmp, c) = contest();
+    let mut cfg = c.config();
+    cfg.start = format_local(online::now_ms() - 60_000);
+    cfg.submit_interval_s = 60;
+    c.set_config(cfg).unwrap();
+    let a = team(&c, "alice");
+    let ready = std::sync::Barrier::new(8);
+    let accepted = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    ready.wait();
+                    c.submit(&a, "a", "cpp", b"int main() {}", "").unwrap()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter_map(|r| match r {
+                Ok(id) => Some(id),
+                Err(SubmitError::TooSoon { .. }) => None,
+                other => panic!("unexpected submission result: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(accepted.len(), 1);
+    let sub = c.db.submission(accepted[0]).unwrap().unwrap();
+    assert_eq!(c.source(&sub).unwrap(), "int main() {}");
+    assert_eq!(c.db.submissions(Some(a.id)).unwrap().len(), 1);
+}
+
+#[test]
+fn password_reset_and_role_changes_invalidate_sessions() {
+    let (_tmp, c) = contest();
+    let mut a = team(&c, "alice");
+    let now = online::now_ms();
+    let ip = "127.0.0.1";
+    let (_, hash) = c.db.account_for_login("alice").unwrap().unwrap();
+    assert!(c.db.create_session("old", a.id, now, ip, Some(&hash)).unwrap().is_some());
+    assert!(c.db.active_session("old", now, a.id, Role::Contestant, ip).unwrap());
+    let expires = now + online::db::SESSION_MAX_AGE_SECS * 1000;
+    assert!(c.db.session_account("old", expires).unwrap().is_none());
+    assert!(!c.db.active_session("old", expires, a.id, Role::Contestant, ip).unwrap());
+
+    c.reset_password(a.id, Some("new password".into())).unwrap();
+    assert!(c.db.session_account("old", now).unwrap().is_none());
+    assert!(c.db.create_session("stale", a.id, now, ip, Some(&hash)).unwrap().is_none());
+    let (_, new_hash) = c.db.account_for_login("alice").unwrap().unwrap();
+    assert!(c.db.create_session("valid", a.id, now, ip, Some(&new_hash)).unwrap().is_some());
+    a.role = Role::Jury;
+    c.db.update_account(&a).unwrap();
+    assert!(c.db.session_account("valid", now).unwrap().is_none());
+    assert!(c.db.create_session("desktop", a.id, now, ip, None).unwrap().is_none());
+}
+
 /// Record a finished judging directly (no judging service needed).
 fn judged(c: &OnlineContest, acc: &Account, problem: &str, at_ms: i64, outcome: Outcome) -> i64 {
     let (sid, jid) = c.db.add_submission(acc.id, problem, "cpp", "a.cpp", 10, at_ms, "").unwrap();

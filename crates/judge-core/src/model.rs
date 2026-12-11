@@ -16,6 +16,35 @@ use serde::{Deserialize, Serialize};
 
 pub const CONTEST_FILE: &str = "contest.toml";
 
+/// A regular Windows file name, with no alternate stream or device aliases.
+pub fn valid_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        && !matches!(
+            stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+}
+
+pub(crate) fn valid_relative_file(path: &str) -> bool {
+    let mut parts = path.split(['/', '\\']).peekable();
+    while let Some(part) = parts.next() {
+        if part == "." && parts.peek().is_some() {
+            continue;
+        }
+        if !valid_file_name(part) {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Contest {
     #[serde(default)]
@@ -425,20 +454,61 @@ impl Contest {
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
+        self.validate()?;
         let text = toml::to_string_pretty(self)?;
         let path = dir.join(CONTEST_FILE);
-        let tmp = dir.join(".contest.toml.tmp");
-        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::Write::write_all(tmp.as_file_mut(), text.as_bytes())?;
+        tmp.persist(&path).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
         for p in &self.problems {
-            anyhow::ensure!(!p.name.trim().is_empty(), "problem with empty name");
+            let check = |field: &str, value: &str, valid: fn(&str) -> bool| -> Result<()> {
+                anyhow::ensure!(valid(value), "problem {:?}: invalid {field} path {value:?}", p.name);
+                Ok(())
+            };
+            check("name", &p.name, valid_file_name)?;
+            check("source_name", p.source_name(), valid_file_name)?;
+            if !p.stdio {
+                check("input_file", &p.input_file(), valid_file_name)?;
+                check("output_file", &p.output_file(), valid_file_name)?;
+            }
+            check("answer_ext", p.answer_ext(), valid_file_name)?;
+            if let Some(c) = &p.checker {
+                // An empty value in a Lemon file means a missing checker.
+                if !c.path.is_empty() {
+                    check("checker", &c.path, valid_relative_file)?;
+                }
+            }
+            for path in p.interactor.iter().chain(p.samples.iter()).chain(std::iter::once(&p.statement)) {
+                if !path.is_empty() {
+                    check("problem data", path, valid_relative_file)?;
+                }
+            }
+            if let Some(g) = &p.grader {
+                for path in [&g.header_name, &g.header_path, &g.grader_path] {
+                    if !path.is_empty() {
+                        check("grader", path, valid_relative_file)?;
+                    }
+                }
+            }
+            if let Some(c) = &p.communication {
+                for path in &c.sources {
+                    check("communication source", path, valid_file_name)?;
+                }
+                for path in &c.interfaces {
+                    check("communication interface", path, valid_relative_file)?;
+                }
+            }
             anyhow::ensure!(seen.insert(p.name.to_lowercase()), "duplicate problem name {}", p.name);
             for (i, s) in p.subtasks.iter().enumerate() {
+                for case in &s.cases {
+                    check("test input", &case.input, valid_relative_file)?;
+                    check("test output", &case.output, valid_relative_file)?;
+                }
                 for &d in &s.depends {
                     anyhow::ensure!(
                         d >= 1 && d <= i,
@@ -549,6 +619,22 @@ cases = [{ input = "sum/2.in", output = "sum/2.out" }]
         let mut p = Problem::new("a");
         p.subtasks.push(Subtask { score: 10.0, time_ms: 1000, memory_mb: 256, cases: vec![], depends: vec![1] });
         c.problems.push(p);
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn contest_paths_are_confined_to_their_directories() {
+        for name in ["../sum", r"a\b", "NUL.cpp", "COM1", "sum.", "sum ", "sum:alternate"] {
+            let c = Contest { problems: vec![Problem::new(name)], ..Default::default() };
+            assert!(c.validate().is_err(), "accepted {name:?}");
+        }
+        let mut c = Contest { problems: vec![Problem::new("题目 A")], ..Default::default() };
+        c.problems[0].statement = r".\题目 A\题面.html".into();
+        c.validate().unwrap();
+        c.problems[0].samples.push("题目 A/../sample.in".into());
+        assert!(c.validate().is_err());
+        c.problems[0].samples.clear();
+        c.problems[0].output_file = r"C:\outside.out".into();
         assert!(c.validate().is_err());
     }
 }

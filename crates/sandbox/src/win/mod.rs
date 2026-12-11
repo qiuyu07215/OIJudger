@@ -157,7 +157,10 @@ impl Container {
     /// Delete everything in the container profile's TEMP folder.
     pub fn wipe_profile_temp(&self) {
         if let Some(ac) = profile_folder(&self.name) {
-            wipe_dir(&ac.join("Temp"));
+            let temp = ac.join("Temp");
+            if crate::is_plain_dir(&ac) && crate::is_plain_dir(&temp) {
+                wipe_dir(&temp);
+            }
         }
     }
 
@@ -322,6 +325,7 @@ struct Running {
     job: OwnedHandle,
     port: OwnedHandle,
     start: Instant,
+    cwd: std::path::PathBuf,
     limits: Limits,
 }
 
@@ -586,7 +590,7 @@ fn create(sid: Option<&Sid>, mut spec: RunSpec, resume: bool) -> Result<Child> {
     // this is what lets the other side observe EOF.
     drop((stdin, stdout, stderr));
 
-    Ok(Child { state: ChildState::Running(Running { process, job, port, start, limits: spec.limits }) })
+    Ok(Child { state: ChildState::Running(Running { process, job, port, start, cwd: spec.cwd, limits: spec.limits }) })
 }
 
 #[derive(Default)]
@@ -672,7 +676,15 @@ impl Running {
     }
 
     fn output_size(&self) -> u64 {
-        self.limits.watch_files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+        if !crate::is_plain_dir(&self.cwd) {
+            return u64::MAX;
+        }
+        self.limits
+            .watch_files
+            .iter()
+            .filter_map(|p| std::fs::symlink_metadata(p).ok())
+            .filter(crate::is_plain_file_metadata)
+            .fold(0u64, |size, m| size.saturating_add(m.len()))
     }
 
     fn kill(&self) {

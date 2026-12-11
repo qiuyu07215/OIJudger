@@ -83,7 +83,10 @@ function showCredentials(c: Credential[]) {
   showCreds.value = true;
 }
 function exportCsv() {
-  const q = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
+  const q = (s: string) => {
+    const literal = /^[=+@＝＋－＠-]/.test(s.trimStart()) || /^[\t\r\n]/.test(s) ? `'${s}` : s;
+    return /[",\r\n]/.test(literal) ? `"${literal.replace(/"/g, '""')}"` : literal;
+  };
   const lines = ["username,display_name,seat,password", ...creds.value.map((c) => [c.username, c.display_name, c.seat, c.password].map(q).join(","))];
   download("passwords.csv", lines.join("\r\n") + "\r\n");
 }

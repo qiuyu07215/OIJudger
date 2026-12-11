@@ -123,6 +123,8 @@ pub struct OnlineContest {
     service: Mutex<Option<JudgeService>>,
     notify: Notify,
     me: Weak<OnlineContest>,
+    /// Keep the submission interval check and insertion in one critical section.
+    submitting: Mutex<()>,
     /// Serialises writing submissions back into `source/`.
     write_back: Mutex<()>,
     /// Bumped by every change that can affect a scoreboard.
@@ -139,6 +141,7 @@ pub struct OnlineContest {
 struct BoardCache {
     gen: u64,
     frozen: bool,
+    problems_visible: bool,
     at: Option<Instant>,
     jury: Option<Arc<Scoreboard>>,
     public: Option<Arc<Scoreboard>>,
@@ -162,6 +165,7 @@ impl OnlineContest {
         let dir = ContestDir::new(std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf()));
         let mut contest = Contest::load(&dir.root)?;
         contest.online.get_or_insert_with(OnlineConfig::default);
+        create_directory_tree(&dir.root, &[".oij"])?;
         let db = Db::open(&dir.online_db())?;
         Ok(Arc::new_cyclic(|me| OnlineContest {
             dir,
@@ -171,6 +175,7 @@ impl OnlineContest {
             service: Mutex::new(None),
             notify,
             me: me.clone(),
+            submitting: Mutex::new(()),
             write_back: Mutex::new(()),
             board_gen: AtomicU64::new(0),
             board_cache: Mutex::new(BoardCache::default()),
@@ -395,6 +400,7 @@ impl OnlineContest {
         source: &[u8],
         ip: &str,
     ) -> Result<std::result::Result<i64, SubmitError>> {
+        let _submit = self.submitting.lock();
         let now = now_ms();
         let cfg = self.config();
         let jury = account.role.is_jury();
@@ -410,7 +416,7 @@ impl OnlineContest {
         }
         let Some(p) = self.problem(problem) else { return Ok(Err(SubmitError::UnknownProblem)) };
         let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-        if Lang::from_path(Path::new(&format!("x.{ext}"))).is_none() {
+        if !matches!(ext.as_str(), "c" | "cpp" | "cc" | "cxx" | "c++") {
             return Ok(Err(SubmitError::UnsupportedLanguage));
         }
         if matches!(p.kind, ProblemKind::Answer | ProblemKind::Communication) {
@@ -419,24 +425,38 @@ impl OnlineContest {
         if source.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(Err(SubmitError::Empty));
         }
-        if source.len() as u64 > cfg.max_source_kb * 1024 {
+        if source.len() as u64 > cfg.max_source_kb.saturating_mul(1024) {
             return Ok(Err(SubmitError::TooLarge { max_kb: cfg.max_source_kb }));
         }
         if !jury {
             if let Some(last) = self.db.last_submission_ms(account.id)? {
-                let wait = cfg.submit_interval_s as i64 * 1000 - (now - last);
-                if wait > 0 {
-                    return Ok(Err(SubmitError::TooSoon { wait_s: (wait as u64).div_ceil(1000) }));
+                let elapsed = now.saturating_sub(last).max(0) as u64;
+                let wait = cfg.submit_interval_s.saturating_mul(1000).saturating_sub(elapsed);
+                if wait != 0 {
+                    return Ok(Err(SubmitError::TooSoon { wait_s: wait.div_ceil(1000) }));
                 }
             }
         }
         anyhow::ensure!(valid_username(&account.username), "invalid user name");
         let filename = format!("{}.{ext}", p.source_name());
         let lang = if ext == "c" { "c" } else { "cpp" };
-        let (sid, jid) = self.db.add_submission(account.id, &p.name, lang, &filename, source.len() as i64, now, ip)?;
-        let dir = self.submission_root(sid).join(&account.username).join(&p.name);
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join(&filename), source).context("storing submission")?;
+        let submission_dir = |sid: i64| self.submission_root(sid).join(&account.username).join(&p.name);
+        let (sid, jid) = self.db.add_submission_with_archive(
+            account.id,
+            &p.name,
+            lang,
+            &filename,
+            source.len() as i64,
+            now,
+            ip,
+            |sid| {
+                let dir = create_directory_tree(
+                    &self.dir.root,
+                    &[".oij", "submissions", &sid.to_string(), &account.username, &p.name],
+                )?;
+                write_file(&dir, &filename, source).context("storing submission")
+            },
+        )?;
         self.db.log(now, &account.username, "submit", &format!("#{sid} {}", p.name));
         if too_late {
             self.db.judging_done(jid, JudgingState::Done, Outcome::Pending, TOO_LATE, 0.0, 0.0, &[], 0, "", now)?;
@@ -444,7 +464,10 @@ impl OnlineContest {
             return Ok(Ok(sid));
         }
         if cfg.format != ContestFormat::Ioi && !jury {
-            self.write_back(&account.username, &p, &dir.join(&filename))?;
+            if let Err(e) = self.write_back(&account.username, &p, &submission_dir(sid).join(&filename)) {
+                eprintln!("Writing submission {sid} into source/ failed: {e:#}");
+                self.db.log(now, &account.username, "write_back_failed", &format!("#{sid}: {e:#}"));
+            }
         }
         self.emit(Notice::Submission { id: sid, account: account.id });
         self.enqueue(sid, jid)?;
@@ -456,6 +479,7 @@ impl OnlineContest {
     pub fn source(&self, sub: &Submission) -> Result<String> {
         let acc = self.db.account(sub.account_id)?.context("account not found")?;
         let p = self.submission_root(sub.id).join(&acc.username).join(&sub.problem).join(&sub.filename);
+        let p = confined_file(&self.dir.submissions(), &p).context("invalid submission archive path")?;
         Ok(String::from_utf8_lossy(&std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?)
             .into_owned())
     }
@@ -464,15 +488,20 @@ impl OnlineContest {
     /// previous one (also with another extension).
     fn write_back(&self, username: &str, p: &Problem, file: &Path) -> Result<()> {
         let _g = self.write_back.lock();
-        let dir = self.dir.contest_source().join(username).join(&p.name);
-        std::fs::create_dir_all(&dir)?;
+        let dir = create_directory_tree(&self.dir.root, &["source", username, &p.name])?;
+        let name = file.file_name().and_then(|n| n.to_str()).context("invalid submission file name")?;
+        let file = confined_file(&self.dir.submissions(), file).context("invalid submission archive path")?;
+        write_file(&dir, name, &std::fs::read(file)?).context("writing submission into source/")?;
         for ext in Lang::SOURCE_EXTS {
-            let old = dir.join(format!("{}.{ext}", p.source_name()));
-            if old.is_file() {
-                std::fs::remove_file(&old)?;
+            let old = format!("{}.{ext}", p.source_name());
+            if old != name {
+                match std::fs::remove_file(dir.join(old)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
-        std::fs::copy(file, dir.join(file.file_name().unwrap())).context("writing submission into source/")?;
         Ok(())
     }
 
@@ -545,7 +574,7 @@ impl OnlineContest {
         self.db.get_state(key).ok().flatten().is_some_and(|v| v == "1")
     }
 
-    fn board_problems(&self) -> Vec<BoardProblem> {
+    pub fn board_problems(&self) -> Vec<BoardProblem> {
         self.problems()
             .iter()
             .enumerate()
@@ -595,11 +624,15 @@ impl OnlineContest {
         IcpcRules { penalty_min: cfg.penalty_min as i64, compile_error_penalty: cfg.compile_error_penalty }
     }
 
-    fn board_cache(&self, frozen: bool) -> MutexGuard<'_, BoardCache> {
+    fn board_cache(&self, frozen: bool, problems_visible: bool) -> MutexGuard<'_, BoardCache> {
         let mut c = self.board_cache.lock();
         let gen = self.board_gen.load(Ordering::Acquire);
-        if c.gen != gen || c.frozen != frozen || c.at.is_none_or(|t| t.elapsed() > BOARD_MAX_AGE) {
-            *c = BoardCache { gen, frozen, at: Some(Instant::now()), ..Default::default() };
+        if c.gen != gen
+            || c.frozen != frozen
+            || c.problems_visible != problems_visible
+            || c.at.is_none_or(|t| t.elapsed() > BOARD_MAX_AGE)
+        {
+            *c = BoardCache { gen, frozen, problems_visible, at: Some(Instant::now()), ..Default::default() };
         }
         c
     }
@@ -607,45 +640,52 @@ impl OnlineContest {
     /// The scoreboard as `viewer` sees it (cached; see [`BoardCache`]).
     pub fn scoreboard(&self, viewer: Viewer) -> Result<Arc<Scoreboard>> {
         let jury = matches!(viewer, Viewer::Jury);
-        let frozen = self.frozen(now_ms());
-        let mut c = self.board_cache(frozen);
+        let now = now_ms();
+        let frozen = self.frozen(now);
+        let visible = matches!(self.clock().phase(now), Phase::Running | Phase::Ended);
+        let mut c = self.board_cache(frozen, visible);
         let slot = if jury { &mut c.jury } else { &mut c.public };
         if let Some(b) = slot {
             return Ok(b.clone());
         }
-        let b = Arc::new(self.compute_scoreboard(jury, frozen)?);
+        let b = Arc::new(self.compute_scoreboard(jury, frozen, jury || visible)?);
         *slot = Some(b.clone());
         Ok(b)
     }
 
-    fn compute_scoreboard(&self, jury: bool, frozen_now: bool) -> Result<Scoreboard> {
+    fn compute_scoreboard(&self, jury: bool, frozen_now: bool, problems_visible: bool) -> Result<Scoreboard> {
         let cfg = self.config();
         let accounts = self.board_accounts()?;
         let ids: Vec<i64> = accounts.iter().map(|a| a.id).collect();
-        let problems = self.board_problems();
+        let problems = if problems_visible { self.board_problems() } else { Vec::new() };
         let names: Vec<String> = problems.iter().map(|p| p.name.clone()).collect();
         let frozen = !jury && frozen_now;
-        let mut hidden = false;
-        let rows = match cfg.format {
-            ContestFormat::Icpc => {
-                scoring::icpc_board(&ids, &names, &self.scoring_subs(&accounts, frozen)?, &Self::icpc_rules(&cfg))
-            }
-            ContestFormat::Ioi => {
-                scoring::ioi_board(&ids, &names, &self.scoring_subs(&accounts, frozen)?, cfg.ioi_scoring)
-            }
-            ContestFormat::Oi => {
-                if jury || self.results_published() {
-                    let store = store::Store::open(&self.dir.results_db())?;
-                    let by_name: HashMap<&str, i64> = accounts.iter().map(|a| (a.username.as_str(), a.id)).collect();
-                    let scores: HashMap<(i64, String), f64> = store
-                        .summaries()?
-                        .into_iter()
-                        .filter_map(|s| Some(((*by_name.get(s.contestant.as_str())?, s.problem), s.score)))
-                        .collect();
-                    scoring::score_board(&ids, &names, &scores)
-                } else {
-                    hidden = true;
-                    scoring::score_board(&ids, &names, &HashMap::new())
+        let mut hidden = !problems_visible;
+        let rows = if !problems_visible {
+            scoring::score_board(&ids, &names, &HashMap::new())
+        } else {
+            match cfg.format {
+                ContestFormat::Icpc => {
+                    scoring::icpc_board(&ids, &names, &self.scoring_subs(&accounts, frozen)?, &Self::icpc_rules(&cfg))
+                }
+                ContestFormat::Ioi => {
+                    scoring::ioi_board(&ids, &names, &self.scoring_subs(&accounts, frozen)?, cfg.ioi_scoring)
+                }
+                ContestFormat::Oi => {
+                    if jury || self.results_published() {
+                        let store = store::Store::open(&self.dir.results_db())?;
+                        let by_name: HashMap<&str, i64> =
+                            accounts.iter().map(|a| (a.username.as_str(), a.id)).collect();
+                        let scores: HashMap<(i64, String), f64> = store
+                            .summaries()?
+                            .into_iter()
+                            .filter_map(|s| Some(((*by_name.get(s.contestant.as_str())?, s.problem), s.score)))
+                            .collect();
+                        scoring::score_board(&ids, &names, &scores)
+                    } else {
+                        hidden = true;
+                        scoring::score_board(&ids, &names, &HashMap::new())
+                    }
                 }
             }
         };
@@ -669,9 +709,11 @@ impl OnlineContest {
     /// the freeze it keeps updating with the team's own results, and its
     /// rank is unknown (0, shown as "?").
     pub fn team_row(&self, account: i64) -> Result<Option<Scoreboard>> {
-        let frozen = self.frozen(now_ms());
+        let now = now_ms();
+        let frozen = self.frozen(now);
+        let visible = matches!(self.clock().phase(now), Phase::Running | Phase::Ended);
         let cfg = self.config();
-        if cfg.format == ContestFormat::Oi || !frozen {
+        if cfg.format == ContestFormat::Oi || !frozen || !visible {
             // Same as the row on the board everyone sees.
             let b = self.scoreboard(Viewer::Contestant(account))?;
             let rows: Vec<BoardRow> = b.rows.iter().filter(|r| r.row.account == account).cloned().collect();
@@ -687,7 +729,7 @@ impl OnlineContest {
             }));
         }
         let snapshot = {
-            let mut cache = self.board_cache(true);
+            let mut cache = self.board_cache(true, true);
             if let Some(snapshot) = &cache.snapshot {
                 snapshot.clone()
             } else {
@@ -852,7 +894,6 @@ impl OnlineContest {
     pub fn reset_password(&self, id: i64, password: Option<String>) -> Result<String> {
         let password = password.filter(|p| !p.is_empty()).unwrap_or_else(crate::accounts::generate_password);
         self.db.set_password_hash(id, &hash_password(&password)?)?;
-        self.db.delete_sessions_of(id)?;
         Ok(password)
     }
 
@@ -928,17 +969,17 @@ impl OnlineContest {
     pub fn samples(&self, p: &Problem) -> Vec<PathBuf> {
         let data = self.dir.data();
         if !p.samples.is_empty() {
-            return p.samples.iter().map(|s| data.join(s)).filter(|f| f.is_file() && f.starts_with(&data)).collect();
+            return p.samples.iter().map(|s| data.join(s)).filter(|f| confined_file(&data, f).is_some()).collect();
         }
         let mut v: Vec<PathBuf> = std::fs::read_dir(data.join(&p.name))
             .map(|rd| {
                 rd.flatten()
                     .map(|e| e.path())
                     .filter(|f| {
-                        f.is_file()
-                            && f.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.to_ascii_lowercase().starts_with("sample"))
+                        f.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().starts_with("sample"))
+                            && confined_file(&data, f).is_some()
                     })
                     .collect()
             })
@@ -954,17 +995,59 @@ impl OnlineContest {
             ["statement.pdf", "statement.md", "statement.html"]
                 .iter()
                 .map(|f| format!("{}/{f}", p.name))
-                .find(|r| data.join(r).is_file())?
+                .find(|r| confined_file(&data, &data.join(r)).is_some())?
         } else {
             p.statement.clone()
         };
         let f = data.join(rel);
-        (f.is_file() && f.starts_with(&data) && !rel_has_parent(&f, &data)).then_some(f)
+        confined_file(&data, &f).map(|_| f)
+    }
+
+    /// Resolve a published path before opening it. Images also have to
+    /// resolve to a file inside the statement's directory.
+    pub fn published_file(&self, path: &Path, asset_dir: Option<&Path>) -> Option<PathBuf> {
+        let resolved = confined_file(&self.dir.data(), path)?;
+        if let Some(dir) = asset_dir {
+            if !resolved.starts_with(dir.canonicalize().ok()?) {
+                return None;
+            }
+        }
+        Some(resolved)
     }
 }
 
-fn rel_has_parent(f: &Path, base: &Path) -> bool {
-    f.strip_prefix(base).map(|r| r.components().any(|c| matches!(c, std::path::Component::ParentDir))).unwrap_or(true)
+fn create_directory_tree(root: &Path, parts: &[&str]) -> Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    for part in parts {
+        anyhow::ensure!(judge_core::model::valid_file_name(part), "invalid directory name {part:?}");
+        path.push(part);
+        match std::fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+        anyhow::ensure!(sandbox::is_plain_dir(&path), "invalid directory {}", path.display());
+    }
+    Ok(path)
+}
+
+fn write_file(dir: &Path, name: &str, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+    anyhow::ensure!(judge_core::model::valid_file_name(name), "invalid file name {name:?}");
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(contents)?;
+    tmp.persist(dir.join(name))?;
+    Ok(())
+}
+
+fn confined_file(base: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(base).ok()?;
+    if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let base = base.canonicalize().ok()?;
+    let path = path.canonicalize().ok()?;
+    (path.starts_with(&base) && path.is_file()).then_some(path)
 }
 
 /// "A", "B", ..., "Z", "AA", ...

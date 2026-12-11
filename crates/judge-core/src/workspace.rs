@@ -85,7 +85,9 @@ impl Worker {
     fn rotate(&self, cur: &Mutex<PathBuf>, base: &str, prefix: &str) -> Result<PathBuf> {
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let dir = self.root.join(base).join(format!("{prefix}{n}"));
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let container = if base == "run" { &self.container } else { &self.build_container };
+        container.grant_dir(&dir).with_context(|| format!("granting {}", dir.display()))?;
         let old = std::mem::replace(&mut *cur.lock(), dir.clone());
         defer_delete(old);
         Ok(dir)
@@ -103,18 +105,11 @@ impl Worker {
         self.root.join("check")
     }
 
-    /// Remove everything in `dir` except the names in `keep`.
-    pub fn clean_dir(&self, dir: &Path, keep: &[&str]) -> Result<()> {
-        if !dir.exists() {
-            std::fs::create_dir_all(dir)?;
-            return Ok(());
-        }
+    /// Clear a scratch directory without following a replacement directory link.
+    pub fn clean_dir(&self, dir: &Path) -> Result<()> {
+        anyhow::ensure!(sandbox::is_plain_dir(dir), "invalid scratch directory {}", dir.display());
         for e in std::fs::read_dir(dir)? {
             let e = e?;
-            let name = e.file_name();
-            if keep.iter().any(|k| name.eq_ignore_ascii_case(k)) {
-                continue;
-            }
             let p = e.path();
             let ft = e.file_type()?;
             let r = if ft.is_dir() { std::fs::remove_dir_all(&p) } else { remove_file_retry(&p) };
@@ -150,7 +145,7 @@ fn remove_file_retry(p: &Path) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
                 // Read-only files created by the program.
-                if let Ok(m) = std::fs::metadata(p) {
+                if let Some(m) = std::fs::symlink_metadata(p).ok().filter(|_| sandbox::is_single_link_file(p)) {
                     let mut perm = m.permissions();
                     #[allow(clippy::permissions_set_readonly_false)]
                     perm.set_readonly(false);
@@ -360,12 +355,12 @@ impl Worker {
             std::fs::create_dir_all(wroot.join(d))?;
         }
         let run = wroot.join("run");
-        container.grant_dir(&run).with_context(|| format!("granting {}", run.display()))?;
         let build = wroot.join("build");
-        build_container.grant_dir(&build).with_context(|| format!("granting {}", build.display()))?;
         let (run0, build0) = (run.join("t0"), build.join("b0"));
         std::fs::create_dir_all(&run0)?;
         std::fs::create_dir_all(&build0)?;
+        container.grant_dir(&run0).with_context(|| format!("granting {}", run0.display()))?;
+        build_container.grant_dir(&build0).with_context(|| format!("granting {}", build0.display()))?;
         Ok(Worker {
             index: i,
             container,

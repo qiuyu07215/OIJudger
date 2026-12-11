@@ -23,7 +23,7 @@ authors = ["OIJudger contributors"]
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 toml = "0.8"
 log = "0.4"
 blake3 = "1"
@@ -32,8 +32,8 @@ regex = "1"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
 walkdir = "2"
-rusqlite = { version = "0.32", features = ["bundled"] }
-rust_xlsxwriter = "0.79"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
+rust_xlsxwriter = "0.105"
 clap = { version = "4", features = ["derive"] }
 windows-sys = "0.59"
 tempfile = "3"

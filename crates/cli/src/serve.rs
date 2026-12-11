@@ -49,7 +49,8 @@ pub fn import(dir: &Path, csv: &Path, out: Option<PathBuf>, settings: AppSetting
     let mut lines = vec!["username,display_name,group,seat,password".to_string()];
     for (a, pw) in list {
         let (_, password) = contest.create_account(a.clone(), pw)?;
-        lines.push(format!("{},{},{},{},{}", a.username, csv_field(&a.display_name), csv_field(&a.group_name), csv_field(&a.seat), password));
+        let row = [&a.username, &a.display_name, &a.group_name, &a.seat, &password];
+        lines.push(row.iter().map(|s| export::csv_text_field(s)).collect::<Vec<_>>().join(","));
     }
     let n = lines.len() - 1;
     match out {
@@ -88,12 +89,4 @@ pub fn reset(dir: &Path, username: &str, settings: AppSettings) -> Result<i32> {
     let pw = contest.reset_password(a.id, None)?;
     println!("New password for {}: {pw}", a.username);
     Ok(0)
-}
-
-fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
 }

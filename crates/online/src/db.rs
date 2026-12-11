@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::scoring::Outcome;
 
+pub const SESSION_MAX_AGE_SECS: i64 = 24 * 60 * 60;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -202,6 +204,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     seen_ms INTEGER NOT NULL,
     ip TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS sessions_created ON sessions(created_ms);
 CREATE TABLE IF NOT EXISTS submissions (
     id INTEGER PRIMARY KEY,
     account_id INTEGER NOT NULL,
@@ -397,16 +400,29 @@ impl Db {
     }
 
     pub fn update_account(&self, a: &Account) -> Result<()> {
-        self.conn.lock().execute(
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        tx.execute(
+            "DELETE FROM sessions WHERE account_id = ?1 AND EXISTS (
+                SELECT 1 FROM accounts WHERE id = ?1 AND (role != ?2 OR ip_lock != ?3 OR disabled != ?4)
+            )",
+            params![a.id, a.role.as_str(), a.ip_lock, a.disabled as i64],
+        )?;
+        tx.execute(
             "UPDATE accounts SET username = ?2, display_name = ?3, group_name = ?4, seat = ?5, role = ?6,
              ip_lock = ?7, disabled = ?8 WHERE id = ?1",
             params![a.id, a.username, a.display_name, a.group_name, a.seat, a.role.as_str(), a.ip_lock, a.disabled as i64],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn set_password_hash(&self, id: i64, hash: &str) -> Result<()> {
-        self.conn.lock().execute("UPDATE accounts SET password_hash = ?2 WHERE id = ?1", params![id, hash])?;
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        tx.execute("UPDATE accounts SET password_hash = ?2 WHERE id = ?1", params![id, hash])?;
+        tx.execute("DELETE FROM sessions WHERE account_id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -442,19 +458,48 @@ impl Db {
 
     // ---- sessions -------------------------------------------------------
 
-    pub fn create_session(&self, token_hash: &str, account_id: i64, now: i64, ip: &str) -> Result<()> {
-        self.conn.lock().execute(
+    /// Issue a session only if the verified password hash is still current.
+    /// The desktop's one-time login can only issue sessions for an admin.
+    pub fn create_session(
+        &self,
+        token_hash: &str,
+        account_id: i64,
+        now: i64,
+        ip: &str,
+        password_hash: Option<&str>,
+    ) -> Result<Option<Account>> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let account = tx
+            .query_row(
+                &format!(
+                    "SELECT {ACCOUNT_COLS} FROM accounts WHERE id = ?1 AND disabled = 0
+                AND (ip_lock = '' OR ip_lock = ?2)
+                AND (password_hash = ?3 OR (?3 IS NULL AND role = 'admin'))"
+                ),
+                params![account_id, ip, password_hash],
+                account_row,
+            )
+            .optional()?;
+        let Some(account) = account else { return Ok(None) };
+        tx.execute("DELETE FROM sessions WHERE created_ms <= ?1", [now - SESSION_MAX_AGE_SECS * 1000])?;
+        tx.execute(
             "INSERT INTO sessions (token_hash, account_id, created_ms, seen_ms, ip) VALUES (?1, ?2, ?3, ?3, ?4)",
             params![token_hash, account_id, now, ip],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(Some(account))
     }
 
     /// Account of a session; refreshes its last-seen time.
     pub fn session_account(&self, token_hash: &str, now: i64) -> Result<Option<Account>> {
         let c = self.conn.lock();
         let id: Option<i64> = c
-            .query_row("SELECT account_id FROM sessions WHERE token_hash = ?1", [token_hash], |r| r.get(0))
+            .query_row(
+                "SELECT account_id FROM sessions WHERE token_hash = ?1 AND created_ms > ?2",
+                params![token_hash, now - SESSION_MAX_AGE_SECS * 1000],
+                |r| r.get(0),
+            )
             .optional()?;
         let Some(id) = id else { return Ok(None) };
         c.execute("UPDATE sessions SET seen_ms = ?2 WHERE token_hash = ?1", params![token_hash, now])?;
@@ -466,9 +511,14 @@ impl Db {
         Ok(())
     }
 
-    pub fn delete_sessions_of(&self, account_id: i64) -> Result<()> {
-        self.conn.lock().execute("DELETE FROM sessions WHERE account_id = ?1", [account_id])?;
-        Ok(())
+    pub fn active_session(&self, token_hash: &str, now: i64, account_id: i64, role: Role, ip: &str) -> Result<bool> {
+        Ok(self.conn.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions s JOIN accounts a ON a.id = s.account_id
+                WHERE s.token_hash = ?1 AND s.created_ms > ?2 AND a.id = ?3 AND a.role = ?4
+                AND a.disabled = 0 AND (a.ip_lock = '' OR a.ip_lock = ?5))",
+            params![token_hash, now - SESSION_MAX_AGE_SECS * 1000, account_id, role.as_str(), ip],
+            |r| r.get(0),
+        )?)
     }
 
     /// Accounts seen in the last `window_ms`.
@@ -493,6 +543,21 @@ impl Db {
         at_ms: i64,
         ip: &str,
     ) -> Result<(i64, i64)> {
+        self.add_submission_with_archive(account_id, problem, lang, filename, size, at_ms, ip, |_| Ok(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_submission_with_archive(
+        &self,
+        account_id: i64,
+        problem: &str,
+        lang: &str,
+        filename: &str,
+        size: i64,
+        at_ms: i64,
+        ip: &str,
+        archive: impl FnOnce(i64) -> Result<()>,
+    ) -> Result<(i64, i64)> {
         let mut c = self.conn.lock();
         let tx = c.transaction()?;
         tx.execute(
@@ -502,6 +567,7 @@ impl Db {
         let sid = tx.last_insert_rowid();
         tx.execute("INSERT INTO judgings (submission_id, state) VALUES (?1, 'queued')", [sid])?;
         let jid = tx.last_insert_rowid();
+        archive(sid)?;
         tx.commit()?;
         Ok((sid, jid))
     }

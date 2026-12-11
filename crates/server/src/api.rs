@@ -130,7 +130,7 @@ struct Info {
 }
 
 fn problems_visible(st: &State, acc: Option<&Account>) -> bool {
-    acc.is_some_and(|a| a.role != Role::Contestant)
+    acc.is_some_and(|a| a.role.is_jury())
         || (acc.is_some() && matches!(st.contest.clock().phase(online::now_ms()), Phase::Running | Phase::Ended))
 }
 
@@ -141,7 +141,7 @@ async fn info(S(st): S<State>, MaybeUser(acc, _): MaybeUser) -> ApiResult<Json<I
     let now = online::now_ms();
     let contest = c.contest();
     let problems = if problems_visible(&st, acc.as_ref()) {
-        let board = c.scoreboard(Viewer::Public).map(|b| b.problems.clone()).unwrap_or_default();
+        let board = c.board_problems();
         contest
             .problems
             .iter()
@@ -212,39 +212,33 @@ struct LoginReq {
 
 async fn login(S(st): S<State>, MaybeUser(_, ip): MaybeUser, Json(req): Json<LoginReq>) -> ApiResult<Response> {
     let now = online::now_ms();
-    {
-        let mut f = st.login_failures.lock();
-        let e = f.entry(ip.clone()).or_insert((0, now));
-        if now - e.1 > 60_000 {
-            *e = (0, now);
-        }
-        if e.0 >= 10 {
-            return Err(ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_attempts",
-                "too many failed logins; wait a minute",
-            ));
-        }
-    }
-    let found = st.contest.db.account_for_login(req.username.trim())?;
+    let permit = st.password_checks.clone().try_acquire_owned().map_err(|_| crate::login_throttled())?;
+    let window = st.reserve_login(&ip)?;
+    let username = req.username.trim();
+    let found = if username.len() <= 32 { st.contest.db.account_for_login(username)? } else { None };
+    let token = online::accounts::generate_token();
     let ok = match found {
-        Some((acc, hash)) => {
-            let pw = req.password.clone();
-            let verified = tokio::task::spawn_blocking(move || online::accounts::verify_password(&pw, &hash))
-                .await
-                .unwrap_or(false);
-            (verified && !acc.disabled && (acc.ip_lock.is_empty() || acc.ip_lock == ip)).then_some(acc)
+        Some((acc, hash)) if !acc.disabled && (acc.ip_lock.is_empty() || acc.ip_lock == ip) => {
+            let (verified, hash) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                (online::accounts::verify_password(&req.password, &hash), hash)
+            })
+            .await
+            .map_err(anyhow::Error::from)?;
+            if verified {
+                st.contest.db.create_session(&token_hash(&token), acc.id, now, &ip, Some(&hash))?
+            } else {
+                None
+            }
         }
-        None => None,
+        _ => None,
     };
     let Some(acc) = ok else {
-        st.login_failures.lock().entry(ip.clone()).or_insert((0, now)).0 += 1;
-        st.contest.db.log(now, req.username.trim(), "login_failed", &ip);
+        let actor: String = username.chars().take(32).collect();
+        st.contest.db.log(now, &actor, "login_failed", &ip);
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "bad_login", "wrong user name or password"));
     };
-    st.login_failures.lock().remove(&ip);
-    let token = online::accounts::generate_token();
-    st.contest.db.create_session(&token_hash(&token), acc.id, now, &ip)?;
+    st.successful_login(&ip, window);
     st.contest.db.log(now, &acc.username, "login", &ip);
     let mut res = Json(AccountView::from(&acc)).into_response();
     res.headers_mut().insert(header::SET_COOKIE, session_cookie(&token));
@@ -267,9 +261,15 @@ struct TokenQuery {
 
 /// Single-use login link (desktop app opening the jury pages).
 async fn token_login(S(st): S<State>, MaybeUser(_, ip): MaybeUser, Query(q): Query<TokenQuery>) -> ApiResult<Response> {
+    if !ip.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback()) {
+        return Err(ApiError::forbidden());
+    }
     let Some(id) = st.take_one_time(&q.token) else { return Ok(Redirect::to("/login").into_response()) };
     let token = online::accounts::generate_token();
-    st.contest.db.create_session(&token_hash(&token), id, online::now_ms(), &ip)?;
+    let account = st.contest.db.create_session(&token_hash(&token), id, online::now_ms(), &ip, None)?;
+    if account.is_none() {
+        return Ok(Redirect::to("/login").into_response());
+    }
     let mut res = Redirect::to("/jury").into_response();
     res.headers_mut().insert(header::SET_COOKIE, session_cookie(&token));
     Ok(res)
@@ -319,12 +319,15 @@ async fn scoreboard(S(st): S<State>, MaybeUser(acc, _): MaybeUser, headers: Head
 /// what changed.
 async fn events(
     S(st): S<State>,
-    MaybeUser(acc, _): MaybeUser,
+    MaybeUser(acc, ip): MaybeUser,
+    headers: HeaderMap,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = st.events.subscribe();
     let (id, role) = acc.map(|a| (Some(a.id), Some(a.role))).unwrap_or((None, None));
     let jury = role.is_some_and(|r| r.is_jury());
     let staff = role.is_some_and(|r| r != Role::Contestant);
+    let hash = crate::cookie_token(&headers).map(|token| token_hash(&token));
+    let contest = st.contest.clone();
     let stream = BroadcastStream::new(rx).filter_map(move |n| {
         let n = n.ok()?;
         let show = match &n {
@@ -337,6 +340,12 @@ async fn events(
             Notice::Balloon | Notice::Print => staff,
             Notice::Queue { .. } => jury,
         };
+        if show && !matches!(n, Notice::Scoreboard | Notice::Contest) {
+            let (Some(hash), Some(id), Some(role)) = (&hash, id, role) else { return None };
+            if !contest.db.active_session(hash, online::now_ms(), id, role, &ip).unwrap_or(false) {
+                return None;
+            }
+        }
         show.then(|| Ok(SseEvent::default().json_data(&n).unwrap_or_default()))
     });
     let hello = tokio_stream::once(Ok(SseEvent::default().event("hello").data("{}")));
@@ -357,19 +366,35 @@ fn problem_for(st: &State, acc: &Account, name: &str) -> ApiResult<judge_core::P
     st.contest.problem(name).ok_or_else(ApiError::not_found)
 }
 
-fn file_response(path: &std::path::Path, download: Option<&str>) -> ApiResult<Response> {
-    let data = std::fs::read(path).map_err(|_| ApiError::not_found())?;
+async fn file_response(path: &std::path::Path, resolved: &std::path::Path, download: bool) -> ApiResult<Response> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(resolved).await.map_err(|_| ApiError::not_found())?;
+    let data = futures_util::stream::try_unfold(file, |mut file| async move {
+        let mut chunk = vec![0; 64 << 10];
+        let n = file.read(&mut chunk).await?;
+        chunk.truncate(n);
+        Ok::<_, std::io::Error>((n != 0).then_some((chunk, file)))
+    });
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let mime = match ext.as_str() {
+        _ if download => "application/octet-stream".to_string(),
         "md" | "markdown" => "text/markdown; charset=utf-8".to_string(),
         "in" | "out" | "ans" | "txt" => "text/plain; charset=utf-8".to_string(),
         _ => mime_guess::from_path(path).first_or_octet_stream().to_string(),
     };
-    let mut res = ([(header::CONTENT_TYPE, mime)], data).into_response();
-    if let Some(name) = download {
-        if let Ok(v) = format!("attachment; filename=\"{}\"", name.replace('"', "")).parse() {
-            res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-        }
+    let mut res = ([(header::CONTENT_TYPE, mime)], axum::body::Body::from_stream(data)).into_response();
+    if download {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let value = format!("attachment; filename=\"{}\"", name.replace(['"', '\\'], ""));
+        res.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            value.parse().unwrap_or_else(|_| header::HeaderValue::from_static("attachment")),
+        );
+    } else if matches!(ext.as_str(), "html" | "htm" | "svg") {
+        // A direct navigation must be isolated just like the statement iframe.
+        res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(
+            "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"
+        ));
     }
     Ok(res)
 }
@@ -377,7 +402,12 @@ fn file_response(path: &std::path::Path, download: Option<&str>) -> ApiResult<Re
 async fn statement(S(st): S<State>, User(a, _): User, Path(name): Path<String>) -> ApiResult<Response> {
     let p = problem_for(&st, &a, &name)?;
     let f = st.contest.statement(&p).ok_or_else(ApiError::not_found)?;
-    file_response(&f, None)
+    let ext = f.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if !matches!(ext.as_str(), "md" | "markdown" | "html" | "htm" | "pdf") {
+        return Err(ApiError::not_found());
+    }
+    let resolved = st.contest.published_file(&f, None).ok_or_else(ApiError::not_found)?;
+    file_response(&f, &resolved, false).await
 }
 
 /// Images next to the statement (only image types, so test data next to it
@@ -389,13 +419,16 @@ async fn statement_file(
 ) -> ApiResult<Response> {
     let p = problem_for(&st, &a, &name)?;
     let f = st.contest.statement(&p).ok_or_else(ApiError::not_found)?;
-    let ok_name = !file.contains(['/', '\\', ':']) && !file.starts_with('.');
+    let ok_name = judge_core::model::valid_file_name(&file) && !file.starts_with('.');
     let ext = std::path::Path::new(&file).extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
     let image = matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp"));
     if !ok_name || !image {
         return Err(ApiError::not_found());
     }
-    file_response(&f.parent().unwrap().join(file), None)
+    let parent = f.parent().ok_or_else(ApiError::not_found)?;
+    let path = parent.join(file);
+    let resolved = st.contest.published_file(&path, Some(parent)).ok_or_else(ApiError::not_found)?;
+    file_response(&path, &resolved, false).await
 }
 
 async fn sample(S(st): S<State>, User(a, _): User, Path((name, file)): Path<(String, String)>) -> ApiResult<Response> {
@@ -406,7 +439,8 @@ async fn sample(S(st): S<State>, User(a, _): User, Path((name, file)): Path<(Str
         .into_iter()
         .find(|f| f.file_name().is_some_and(|n| n.to_string_lossy() == file))
         .ok_or_else(ApiError::not_found)?;
-    file_response(&f, Some(&file))
+    let resolved = st.contest.published_file(&f, None).ok_or_else(ApiError::not_found)?;
+    file_response(&f, &resolved, true).await
 }
 
 // ---- submissions -------------------------------------------------------------------
@@ -608,8 +642,8 @@ async fn ask(S(st): S<State>, User(a, _): User, Json(req): Json<AskReq>) -> ApiR
     if q.is_empty() || q.len() > 4000 {
         return Err(ApiError::bad_request("question must be 1-4000 characters"));
     }
-    if !req.problem.is_empty() && req.problem != "#technical" && st.contest.problem(&req.problem).is_none() {
-        return Err(ApiError::bad_request("unknown problem"));
+    if !req.problem.is_empty() && req.problem != "#technical" {
+        problem_for(&st, &a, &req.problem)?;
     }
     let id = st.contest.ask(&a, &req.problem, q)?;
     Ok(Json(serde_json::json!({ "id": id })))
@@ -1101,9 +1135,6 @@ async fn update_account(
         return Err(ApiError::bad_request("invalid user name"));
     }
     st.contest.db.update_account(&a).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    if a.disabled {
-        st.contest.db.delete_sessions_of(id)?;
-    }
     st.contest.accounts_changed();
     Ok(StatusCode::NO_CONTENT)
 }

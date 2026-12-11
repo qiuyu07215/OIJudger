@@ -1,7 +1,7 @@
 //! OIJudger process sandbox.
 //!
 //! On Windows every untrusted program (contestant code, compilers working on
-//! contestant code, checkers) runs inside:
+//! contestant code) runs inside:
 //!
 //! * an **AppContainer** with *no* capabilities — the kernel refuses every
 //!   network operation (including loopback) and the process can only open
@@ -31,6 +31,42 @@ pub use status::describe_exit_code;
 pub use win::cpu::{cores as cpu_cores, performance_core_masks, Core as CpuCore};
 #[cfg(windows)]
 pub use win::{init_process, integrity_level, pipe, Child, Container, Toolchain, INTEGRITY_MEDIUM};
+
+/// Inspect a scratch entry without following Windows reparse points.
+fn is_plain_file_metadata(metadata: &std::fs::Metadata) -> bool {
+    metadata.is_file() && !is_reparse_point(metadata)
+}
+
+pub fn is_plain_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_reparse_point(&m))
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// A file that can be moved or have its attributes changed independently.
+pub fn is_single_link_file(path: &Path) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+    let Ok(file) = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let read = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) != 0 };
+    read && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        && info.nNumberOfLinks == 1
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

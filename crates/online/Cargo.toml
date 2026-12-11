@@ -6,6 +6,7 @@ license.workspace = true
 description = "OIJudger online contests: accounts, submissions, scoring (ICPC / OI / IOI), scoreboard freeze, clarifications, balloons"
 
 [dependencies]
+sandbox.workspace = true
 judge-core.workspace = true
 store.workspace = true
 anyhow.workspace = true
@@ -16,7 +17,4 @@ rusqlite.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 argon2 = "0.5"
 rand = "0.8"
-
-[dev-dependencies]
-sandbox.workspace = true
 tempfile.workspace = true

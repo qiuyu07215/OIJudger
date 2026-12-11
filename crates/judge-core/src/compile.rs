@@ -1,6 +1,7 @@
 //! Compiler discovery and sandboxed, cached compilation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +29,7 @@ impl Lang {
             _ => None,
         }
     }
-    pub const SOURCE_EXTS: [&'static str; 4] = ["cpp", "cc", "cxx", "c"];
+    pub const SOURCE_EXTS: [&'static str; 5] = ["cpp", "cc", "cxx", "c", "c++"];
 }
 
 /// One configured compiler.
@@ -150,19 +151,25 @@ fn hidden(mut c: Command) -> Command {
 }
 
 /// Root of precompiled headers, readable by build sandboxes.
-pub fn pch_root() -> PathBuf {
-    crate::workspace::work_base().parent().map(|p| p.join("pch")).unwrap_or_else(|| PathBuf::from("pch"))
+fn pch_root() -> PathBuf {
+    crate::workspace::work_base()
+        .parent()
+        .map(|p| p.join("pch-sandboxed"))
+        .unwrap_or_else(|| PathBuf::from("pch-sandboxed"))
 }
 
 /// Precompiled `<bits/stdc++.h>` for this compiler and its arguments: an
-/// include directory containing `bits/stdc++.h.gch`, built once (outside the
-/// sandbox: it only compiles the compiler's own header) and reused by all
-/// later sessions. Parsing that header dominates the compile time of typical
-/// OI code, so this makes compilation about three times faster.
-pub fn ensure_pch(compiler: &CompilerConfig, version: &str) -> Option<PathBuf> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static BUILT: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+/// include directory containing `bits/stdc++.h.gch`, shared across builds.
+/// The compiler flags can come from the contest, so this step uses the same
+/// AppContainer as ordinary compilation.
+fn ensure_pch(
+    worker: &Worker,
+    compiler: &CompilerConfig,
+    version: &str,
+    limits: &BuildLimits,
+    root: &Path,
+) -> Option<PathBuf> {
+    static BUILT: LazyLock<Mutex<HashMap<PathBuf, bool>>> = LazyLock::new(Default::default);
 
     // Only flags that affect the preprocessor / code generation matter.
     let flags: Vec<String> = split_args(&compiler.args)
@@ -173,41 +180,45 @@ pub fn ensure_pch(compiler: &CompilerConfig, version: &str) -> Option<PathBuf> {
     h.update(compiler.path.to_string_lossy().as_bytes());
     h.update(version.as_bytes());
     h.update(flags.join("\0").as_bytes());
-    let key = h.finalize().to_hex()[..20].to_string();
+    let dir = root.join(&h.finalize().to_hex()[..20]);
 
-    let mut built = BUILT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(r) = built.get(&key) {
-        return r.clone();
+    let mut built = BUILT.lock();
+    if let Some(ok) = built.get(&dir) {
+        return ok.then_some(dir);
     }
-    let root = pch_root();
-    if std::fs::create_dir_all(&root).is_err() || sandbox::Toolchain::grant_read(&root).is_err() {
-        built.insert(key, None);
+    if std::fs::create_dir_all(root).is_err() || sandbox::Toolchain::grant_read(root).is_err() {
+        built.insert(dir, false);
         return None;
     }
-    let dir = root.join(&key);
     let gch = dir.join("bits").join("stdc++.h.gch");
     let result = if gch.is_file() {
-        Some(dir)
+        Some(dir.clone())
     } else {
         let make = || -> Option<PathBuf> {
             std::fs::create_dir_all(gch.parent()?).ok()?;
-            let wrapper = dir.join("wrapper.hpp");
+            let scratch = worker.fresh_build_dir().ok()?;
+            let wrapper = scratch.join("wrapper.hpp");
             std::fs::write(&wrapper, "#include <bits/stdc++.h>\n").ok()?;
-            let tmp = dir.join("bits").join("stdc++.h.gch.tmp");
-            let ok = hidden(Command::new(&compiler.path))
-                .args(&flags)
-                .args(["-x", "c++-header"])
-                .arg(&wrapper)
-                .arg("-o")
-                .arg(&tmp)
-                .output()
-                .ok()?
-                .status
-                .success();
-            if !ok {
+            let output = scratch.join("header.gch");
+            let mut spec = compiler_spec(worker, compiler, &scratch, limits);
+            spec.args = flags.iter().map(Into::into).collect();
+            spec.args.extend(["-x".into(), "c++-header".into(), wrapper.into(), "-o".into(), output.clone().into()]);
+            spec.limits.watch_files.push(output.clone());
+            spec.limits.output_bytes = 512 << 20;
+            worker.build_container().wipe_profile_temp();
+            if worker.build_container().run(spec).ok()?.outcome != sandbox::Outcome::Ok
+                || !sandbox::is_plain_dir(&scratch)
+                || !sandbox::is_single_link_file(&output)
+            {
                 return None;
             }
-            std::fs::rename(&tmp, &gch).ok()?;
+            // Keep the shared header out of the build container's writable
+            // tree, and publish only a complete file from this process.
+            let mut tmp = tempfile::NamedTempFile::new_in(gch.parent()?).ok()?;
+            std::io::copy(&mut std::fs::File::open(output).ok()?, tmp.as_file_mut()).ok()?;
+            if tmp.persist_noclobber(&gch).is_err() && !gch.is_file() {
+                return None;
+            }
             Some(dir.clone())
         };
         let r = make();
@@ -216,7 +227,7 @@ pub fn ensure_pch(compiler: &CompilerConfig, version: &str) -> Option<PathBuf> {
         }
         r
     };
-    built.insert(key, result.clone());
+    built.insert(dir, result.is_some());
     result
 }
 
@@ -553,6 +564,17 @@ impl BuildRequest {
 
 const LOG_LIMIT: usize = 16 * 1024;
 
+fn compiler_spec(worker: &Worker, compiler: &CompilerConfig, dir: &Path, limits: &BuildLimits) -> sandbox::RunSpec {
+    let mut l = sandbox::Limits::program(limits.cpu_ms, limits.memory_mb << 20);
+    l.wall_ms = limits.cpu_ms * 2 + 5000;
+    l.memory_per_job = true;
+    l.max_processes = 16;
+    l.affinity = worker.affinity();
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    sandbox::RunSpec::new(&compiler.path, dir, l)
+        .env("PATH", format!("{};{sysroot}\\System32", compiler.bin_dir().display()))
+}
+
 /// Linker output name. Not `.exe`: antivirus software scans a newly written
 /// executable when it is closed and blocks every access (our move into the
 /// cache) until the scan ends — 0.4 s on average and up to several seconds
@@ -562,7 +584,13 @@ const LOG_LIMIT: usize = 16 * 1024;
 const OUT_NAME: &str = "__oij_out.bin";
 
 fn read_log(path: &Path) -> String {
-    let data = std::fs::read(path).unwrap_or_default();
+    if !sandbox::is_single_link_file(path) {
+        return String::new();
+    }
+    let mut data = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take((LOG_LIMIT + 1) as u64).read_to_end(&mut data);
+    }
     let mut s = String::from_utf8_lossy(&data[..data.len().min(LOG_LIMIT)]).into_owned();
     if data.len() > LOG_LIMIT {
         s.push_str("\n… (truncated)");
@@ -672,7 +700,6 @@ pub(crate) fn build_with_inputs(
         }
     };
 
-    let dir = worker.fresh_build_dir()?;
     let mut args: Vec<String> = Vec::new();
     if req.compiler.lang == Lang::Cpp
         && req
@@ -681,7 +708,7 @@ pub(crate) fn build_with_inputs(
             .zip(&inputs.files)
             .any(|((_, _, main), data)| *main && data.windows(14).any(|w| w == b"bits/stdc++.h>"))
     {
-        if let Some(pch) = ensure_pch(&req.compiler, compiler_version) {
+        if let Some(pch) = ensure_pch(worker, &req.compiler, compiler_version, limits, &pch_root()) {
             // GCC finds bits/stdc++.h.gch here first; with mismatching flags
             // it silently falls back to the real header.
             args.push(format!("-I{}", pch.display()));
@@ -694,14 +721,16 @@ pub(crate) fn build_with_inputs(
     args.push("-s".into());
     args.push("-o".into());
     args.push(OUT_NAME.into());
+    let dir = worker.fresh_build_dir()?;
     for ((_, name, main), data) in req.files.iter().zip(&inputs.files) {
+        anyhow::ensure!(crate::model::valid_relative_file(name), "invalid staged source path {name:?}");
         let dst = dir.join(name);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
         retry_io(|| std::fs::write(&dst, data)).with_context(|| format!("writing {}", dst.display()))?;
         if *main {
-            args.push(name.clone());
+            args.push(format!("./{name}"));
         }
     }
     // Libraries must come after sources for GNU ld.
@@ -712,17 +741,9 @@ pub(crate) fn build_with_inputs(
     let log_path = dir.join("__oij_compile.log");
     let log = std::fs::File::create(&log_path)?;
     let log2 = log.try_clone()?;
-    let mut l = sandbox::Limits::program(limits.cpu_ms, limits.memory_mb << 20);
-    l.wall_ms = limits.cpu_ms * 2 + 5000;
-    l.memory_per_job = true;
-    l.max_processes = 16;
-    l.affinity = worker.affinity();
-    l.output_bytes = 4 << 20;
-    l.watch_files = vec![log_path.clone()];
-
-    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let mut spec = sandbox::RunSpec::new(&req.compiler.path, &dir, l)
-        .env("PATH", format!("{};{sysroot}\\System32", req.compiler.bin_dir().display()));
+    let mut spec = compiler_spec(worker, &req.compiler, &dir, limits);
+    spec.limits.output_bytes = 4 << 20;
+    spec.limits.watch_files.push(log_path.clone());
     spec.args = args.into_iter().map(Into::into).collect();
     spec.stdout = sandbox::Stdio::File(log);
     spec.stderr = sandbox::Stdio::File(log2);
@@ -744,9 +765,10 @@ pub(crate) fn build_with_inputs(
         );
     }
 
+    anyhow::ensure!(sandbox::is_plain_dir(&dir), "compiler scratch directory changed unexpectedly");
     let mut text = read_log(&log_path);
     let out_exe = dir.join(OUT_NAME);
-    if r.outcome == sandbox::Outcome::Ok && out_exe.is_file() {
+    if r.outcome == sandbox::Outcome::Ok && sandbox::is_single_link_file(&out_exe) {
         // Move, not copy: a copy is a new file that antivirus software scans
         // again; a moved file keeps its scan result.
         let tmp = cache_dir.join(format!("{key}.{}.tmp", worker.index()));
@@ -854,6 +876,18 @@ mod tests {
     fn split() {
         assert_eq!(split_args("-O2  -std=c++17 -DX=\"a b\""), vec!["-O2", "-std=c++17", "-DX=a b"]);
         assert!(split_args("   ").is_empty());
+    }
+
+    #[test]
+    fn precompiled_header_is_generated_inside_the_build_sandbox() {
+        sandbox::init_process();
+        let compiler = detect_compilers().into_iter().find(|c| c.lang == Lang::Cpp).expect("MinGW C++ compiler");
+        sandbox::Toolchain::grant_read(&compiler.toolchain_root()).unwrap();
+        let work = crate::workspace::Workspace::new(1, false).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let dir = ensure_pch(&work.workers[0], &compiler, &compiler.version(), &BuildLimits::default(), cache.path())
+            .expect("AppContainer produced the precompiled header");
+        assert!(dir.join("bits/stdc++.h.gch").metadata().unwrap().len() > 0);
     }
 
     #[test]

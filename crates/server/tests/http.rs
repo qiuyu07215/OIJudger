@@ -48,6 +48,75 @@ async fn wait_judged(c: &Client, base: &str, id: i64) -> Value {
     }
 }
 
+#[tokio::test]
+async fn protected_problem_files_and_login() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data/a");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(tmp.path().join("contest.toml"), "[[problem]]\nname = 'a'\n[[problem]]\nname = 'b'\n").unwrap();
+    std::fs::write(data.join("statement.html"), "<p>Statement</p>").unwrap();
+    std::fs::write(data.join("picture.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#).unwrap();
+    std::fs::write(data.join("sample.html"), "<p>Sample</p>").unwrap();
+    std::fs::write(data.join("private.txt"), "private fixture").unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("statement.html"), "outside fixture").unwrap();
+    std::fs::write(outside.join("sample.in"), "outside fixture").unwrap();
+    let junction = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:OIJ_TEST_LINK -Target $env:OIJ_TEST_TARGET | Out-Null"])
+        .env("OIJ_TEST_LINK", tmp.path().join("data/b"))
+        .env("OIJ_TEST_TARGET", &outside)
+        .output().unwrap();
+    assert!(junction.status.success(), "{}", String::from_utf8_lossy(&junction.stderr));
+    let (tx, notify) = server::channel();
+    let contest = OnlineContest::open(tmp.path(), AppSettings::default(), notify).unwrap();
+    let password = contest.ensure_admin().unwrap().unwrap();
+    let state = server::AppState::new(contest.clone(), tx);
+    let handle = server::start(state, "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", handle.addr);
+    let admin = login(&base, "admin", &password).await;
+    let get = |path: &str| admin.get(format!("{base}/api/problems/a/{path}"));
+
+    for path in ["statement", "files/picture.svg"] {
+        let res = get(path).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        let csp = res.headers()["content-security-policy"].to_str().unwrap();
+        assert!(csp.starts_with("sandbox; default-src 'none'"));
+    }
+    let res = get("samples/sample.html").send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "application/octet-stream");
+    assert_eq!(res.headers()["content-disposition"], "attachment; filename=\"sample.html\"");
+    assert_eq!(res.text().await.unwrap(), "<p>Sample</p>");
+    assert_eq!(get("files/private.txt").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    for path in ["statement", "samples/sample.in"] {
+        let res = admin.get(format!("{base}/api/problems/b/{path}")).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    let account = contest.db.account_for_login("admin").unwrap().unwrap().0;
+    let token = handle.state.one_time_login(account.id);
+    let desktop = client();
+    let res = desktop.get(format!("{base}/api/token-login?token={token}")).send().await.unwrap();
+    assert_eq!(res.url().path(), "/jury");
+    assert_eq!(desktop.get(format!("{base}/api/me")).send().await.unwrap().status(), StatusCode::OK);
+    let res = client().get(format!("{base}/api/token-login?token={token}")).send().await.unwrap();
+    assert_eq!(res.url().path(), "/login");
+
+    let anon = client();
+    let bad_login =
+        || anon.post(format!("{base}/api/login")).json(&json!({"username": "unknown", "password": "wrong"}));
+    for _ in 0..9 {
+        assert_eq!(bad_login().send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+    login(&base, "admin", &password).await;
+    assert_eq!(bad_login().send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_login().send().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    handle.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_end_to_end() {
     sandbox::init_process();
@@ -106,6 +175,10 @@ async fn http_end_to_end() {
     // Before the start: no problems, no submissions.
     let info: Value = alice.get(format!("{base}/api/info")).send().await.unwrap().json().await.unwrap();
     assert_eq!(info["problems"].as_array().unwrap().len(), 0);
+    let board: Value = anon.get(format!("{base}/api/scoreboard")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(board["problems"], json!([]));
+    let board: Value = admin.get(format!("{base}/api/scoreboard")).send().await.unwrap().json().await.unwrap();
+    assert!(!board["problems"].as_array().unwrap().is_empty());
     let src_ok = std::fs::read_to_string(src.join("source/alice/sum/sum.cpp")).unwrap();
     let r = alice.post(format!("{base}/api/submit")).json(&json!({"problem": "sum", "lang": "cpp", "source": src_ok})).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
