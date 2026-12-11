@@ -5,7 +5,7 @@
 ## 1. 现状
 
 - 仓库：<https://github.com/qiuyu07215/OIJudger>（公开，MIT 许可），主分支 `master`。
-- 最新版本：**v0.2.2**（编译后不再等待 Defender 扫描；评测程序可加载编译器自带的运行库 DLL）（Releases 页提供普通版与带编译器的便携版两个压缩包）。
+- 最新版本：**v0.2.3**（评测沙箱与在线比赛安全修复，含普通版与带编译器的便携版）。
   - v0.1.0 的标签指向的提交与发布文件不完全对应：发布文件后来换成了 MSVC 构建，但标签没有移动。v0.1.1 的标签与发布文件一致。
 - 平台：只支持 Windows 10/11 x64。沙箱接口已为以后的 Linux 后端预留，但尚未实现。
 - 功能已全部实现：
@@ -112,7 +112,7 @@ cargo build --release -p oijudger -p oij --features oijudger/custom-protocol
 
 ## 5. 发布流程
 
-1. 改版本号（四处）：`Cargo.toml`、`app/src-tauri/tauri.conf.json`、`app/ui/package.json`、`app/ui/package-lock.json`（两处）。
+1. 更新 `Cargo.toml`、`app/src-tauri/tauri.conf.json` 和两个前端的 `package.json` 与 `package-lock.json`，并同步 `Cargo.lock`。
 2. 分别在 app/ui 和 app/web 中运行 `npm run build`（服务端在编译时嵌入 app/web/dist），然后用 MSVC 执行上面的 `cargo build --release ...`。
 3. 运行测试，并跑一次 `oijudger-cli selftest`。
 4. `python scripts/package.py <CARGO_TARGET_DIR> [MinGW 目录，默认 C:\mingw64]`，在 `dist/` 生成两个压缩包：
